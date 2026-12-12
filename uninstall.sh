@@ -7,25 +7,50 @@ USER_DIR="${HOME}"
 TARGET_PLUGIN_DIR="${USER_DIR}/.gemini/config/plugins/agy-context"
 TARGET_SIDECAR_DIR="${USER_DIR}/.gemini/config/sidecars/agy-context"
 TARGET_SIDECAR_DATA="${USER_DIR}/.gemini/antigravity/sidecar_data"
+TARGET_PLUGIN_DATA="${USER_DIR}/.gemini/antigravity/plugin_data/agy-context"
 
 echo "================================================================="
 echo "  Antigravity Context Inspector (agy-context) Uninstaller        "
 echo "================================================================="
 echo ""
 
-# 1. Stop Sidecar via Language Server RPC if running
-echo "[1/3] Stopping background sidecar daemon..."
-if [ -n "${ANTIGRAVITY_LS_ADDRESS}" ] && [ -n "${ANTIGRAVITY_CSRF_TOKEN}" ]; then
+# 1. Stop Sidecar & MCP Server via Language Server RPC or Sidecar reload bridge
+echo "[1/3] Stopping background Sidecar & MCP services..."
+STOPPED=0
+if command -v node >/dev/null 2>&1 && [ -f "${TARGET_PLUGIN_DIR}/scripts/updater.mjs" ]; then
+  STOP_OUT=$(node -e '
+    import(process.argv[1])
+      .then((m) => m.reloadPluginServices({ mode: "stop" }))
+      .then((res) => console.log(JSON.stringify(res || { ok: false })))
+      .catch(() => console.log("{\"ok\":false}"));
+  ' "file://${TARGET_PLUGIN_DIR}/scripts/updater.mjs" 2>/dev/null || echo '{"ok":false}')
+  if echo "${STOP_OUT}" | grep -q '"ok":true'; then
+    STOPPED=1
+    echo "      [OK] Background services stopped."
+  fi
+elif [ -n "${ANTIGRAVITY_LS_ADDRESS}" ] && [ -n "${ANTIGRAVITY_CSRF_TOKEN}" ]; then
   for sid in "agy-context/context-panel" "agy-context"; do
-    curl -s -X POST "http://${ANTIGRAVITY_LS_ADDRESS}/exa.language_server_pb.LanguageServerService/ManageSidecar" \
+    curl -sf -X POST "http://${ANTIGRAVITY_LS_ADDRESS}/exa.language_server_pb.LanguageServerService/ManageSidecar" \
       -H "Content-Type: application/json" \
+      -H "Connect-Protocol-Version: 1" \
       -H "x-codeium-csrf-token: ${ANTIGRAVITY_CSRF_TOKEN}" \
-      -d "{\"sidecarId\":\"${sid}\",\"action\":\"SIDECAR_ACTION_DISABLE\"}" > /dev/null 2>&1 || true
+      -d "{\"sidecarId\":\"${sid}\",\"action\":\"SIDECAR_ACTION_DISABLE\"}" > /dev/null 2>&1 && STOPPED=1 || true
   done
-  echo "      [OK] Sidecar stopped."
+  curl -sf -X POST "http://${ANTIGRAVITY_LS_ADDRESS}/exa.language_server_pb.LanguageServerService/RefreshMcpServers" \
+    -H "Content-Type: application/json" \
+    -H "Connect-Protocol-Version: 1" \
+    -H "x-codeium-csrf-token: ${ANTIGRAVITY_CSRF_TOKEN}" \
+    -d '{"serverName":"agy-context_dashboard"}' > /dev/null 2>&1 || true
+  if [ "${STOPPED}" -eq 1 ]; then
+    echo "      [OK] Sidecar stopped."
+  fi
 fi
 
-# 2. Remove directories
+if [ "${STOPPED}" -eq 0 ]; then
+  echo "      [INFO] No active Language Server connection found; removing files directly."
+fi
+
+# 2. Remove plugin & sidecar bundle directories
 echo "[2/3] Removing plugin and sidecar files..."
 rm -rf "${TARGET_PLUGIN_DIR}"
 rm -rf "${TARGET_SIDECAR_DIR}"
@@ -33,28 +58,16 @@ rm -rf "${TARGET_SIDECAR_DATA}/agy-context"
 rm -rf "${TARGET_SIDECAR_DATA}/agy-context_context-panel"
 echo "      [OK] Removed plugin and sidecar directories."
 
-# 3. Clean config.json
-CFG_PATH="${USER_DIR}/.gemini/config/config.json"
-if [ -f "${CFG_PATH}" ] && command -v node >/dev/null 2>&1; then
-  node -e '
-    const fs = require("fs");
-    try {
-      const p = process.argv[1];
-      const cfg = JSON.parse(fs.readFileSync(p, "utf8"));
-      let changed = false;
-      if (cfg.plugins && cfg.plugins["agy-context"]) {
-        delete cfg.plugins["agy-context"];
-        changed = true;
-      }
-      if (cfg.sidecars && cfg.sidecars["agy-context/context-panel"]) {
-        delete cfg.sidecars["agy-context/context-panel"];
-        changed = true;
-      }
-      if (changed) {
-        fs.writeFileSync(p, JSON.stringify(cfg, null, 2), "utf8");
-      }
-    } catch (e) {}
-  ' "${CFG_PATH}" || true
+# 3. Inform user about preserved persistent data (accounts vault & unlock backups)
+echo "[3/3] Checking persistent plugin data..."
+if [ -d "${TARGET_PLUGIN_DATA}" ]; then
+  DATA_SIZE=$(du -sh "${TARGET_PLUGIN_DATA}" 2>/dev/null | awk '{print $1}')
+  echo "      [INFO] Preserved persistent user data (${DATA_SIZE}) at:"
+  echo "             ${TARGET_PLUGIN_DATA}"
+  echo "             (Contains saved account snapshots, token index, and context-unlock backups."
+  echo "              Delete manually if you want a complete wipe: rm -rf \"${TARGET_PLUGIN_DATA}\")"
+else
+  echo "      [OK] No persistent plugin data directory present."
 fi
 
 echo ""

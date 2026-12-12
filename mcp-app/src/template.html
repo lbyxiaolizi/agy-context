@@ -1,0 +1,881 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="light dark">
+  <title>Antigravity Context Inspector</title>
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <style id="agy-google-fonts">/* __AGY_GOOGLE_FONTS_CSS__ */</style>
+  <style>/* __INLINE_CSS__ */</style>
+</head>
+<body>
+  <div id="app-shell" class="shell">
+    <!-- Left Navigation Sidebar (shadcn/ui Dashboard-01) -->
+    <aside class="rail" data-slot="sidebar" aria-label="侧边导航栏">
+      <div class="rail-brand" data-slot="sidebar-header">
+        <div class="brand-logo">
+          <img src="__AGY_LOGO_DATA_URI__" alt="agy-context logo" />
+        </div>
+        <div class="brand-meta">
+          <div class="brand-title">Context Inspector</div>
+          <div id="rail-version" class="brand-ver mono">v__AGY_PLUGIN_VERSION__</div>
+        </div>
+      </div>
+
+      <nav class="rail-nav" data-slot="sidebar-content" aria-label="主导航">
+        <div class="rail-group" data-slot="sidebar-group">
+          <div class="rail-group-label" data-slot="sidebar-group-label">监控概览</div>
+          <ul class="rail-menu" data-slot="sidebar-menu">
+            <li class="rail-menu-item" data-slot="sidebar-menu-item">
+              <button type="button" class="rail-btn" data-slot="sidebar-menu-button" data-nav="overview" aria-current="page" aria-label="汇总大看板" data-nav-label="汇总大看板">
+                <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect width="7" height="7" x="3" y="3" rx="1"/><rect width="7" height="7" x="14" y="3" rx="1"/><rect width="7" height="7" x="14" y="14" rx="1"/><rect width="7" height="7" x="3" y="14" rx="1"/></svg>
+                <span class="rail-label">汇总大看板</span>
+              </button>
+            </li>
+            <li class="rail-menu-item" data-slot="sidebar-menu-item">
+              <button type="button" class="rail-btn" data-slot="sidebar-menu-button" data-nav="tasks" aria-label="多任务监控" data-nav-label="多任务监控">
+                <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect width="8" height="4" x="8" y="2" rx="1" ry="1"/><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><path d="m9 14 2 2 4-4"/></svg>
+                <span class="rail-label">多任务监控</span>
+                <span id="nav-tasks-badge" class="rail-badge" data-slot="sidebar-menu-badge" hidden>0</span>
+              </button>
+            </li>
+          </ul>
+        </div>
+
+        <div class="rail-group" data-slot="sidebar-group">
+          <div class="rail-group-label" data-slot="sidebar-group-label">诊断与用量</div>
+          <ul class="rail-menu" data-slot="sidebar-menu">
+            <li class="rail-menu-item" data-slot="sidebar-menu-item">
+              <button type="button" class="rail-btn" data-slot="sidebar-menu-button" data-nav="analytics" aria-label="用量分析" data-nav-label="用量分析">
+                <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3v16a2 2 0 0 0 2 2h16"/><path d="M18 17V9"/><path d="M13 17V5"/><path d="M8 17v-3"/></svg>
+                <span class="rail-label">用量分析</span>
+              </button>
+            </li>
+            <li class="rail-menu-item" data-slot="sidebar-menu-item">
+              <button type="button" class="rail-btn" data-slot="sidebar-menu-button" data-nav="sessions" aria-label="会话诊断" data-nav-label="会话诊断">
+                <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M22 12h-2.48a2 2 0 0 0-1.93 1.46l-2.35 8.36a.25.25 0 0 1-.48 0L9.24 2.18a.25.25 0 0 0-.48 0l-2.35 8.36A2 2 0 0 1 4.49 12H2"/></svg>
+                <span class="rail-label">会话诊断</span>
+              </button>
+            </li>
+          </ul>
+        </div>
+
+        <div class="rail-group" data-slot="sidebar-group">
+          <div class="rail-group-label" data-slot="sidebar-group-label">管理与系统</div>
+          <ul class="rail-menu" data-slot="sidebar-menu">
+            <li class="rail-menu-item" data-slot="sidebar-menu-item">
+              <button type="button" class="rail-btn" data-slot="sidebar-menu-button" data-nav="accounts" aria-label="账号与额度" data-nav-label="账号与额度">
+                <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>
+                <span class="rail-label">账号与额度</span>
+              </button>
+            </li>
+            <li class="rail-menu-item" data-slot="sidebar-menu-item">
+              <button type="button" class="rail-btn" data-slot="sidebar-menu-button" data-nav="system" aria-label="系统与解锁" data-nav-label="系统与解锁">
+                <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg>
+                <span class="rail-label">系统与解锁</span>
+                <span id="nav-update-badge" class="rail-dot-badge" data-slot="sidebar-menu-badge" aria-label="发现新版本" hidden></span>
+              </button>
+            </li>
+          </ul>
+        </div>
+      </nav>
+
+      <div class="rail-footer" data-slot="sidebar-footer">
+        <button type="button" id="rail-quota-chip" class="rail-account-card" data-slot="sidebar-menu-button" data-jump="accounts" aria-label="查看账号与额度" data-nav-label="账号与额度">
+          <span class="avatar avatar-sm mono" data-slot="avatar" data-size="sm">
+            <span id="rail-avatar-char" class="avatar-fallback" data-slot="avatar-fallback">?</span>
+            <span id="rail-quota-dot" class="avatar-badge" data-slot="avatar-badge"></span>
+          </span>
+          <span class="rail-footer-text">
+            <span id="rail-quota-name" class="rail-footer-primary truncate">未连接账号</span>
+            <span id="rail-quota-text" class="rail-footer-secondary mono truncate">额度 --</span>
+          </span>
+          <svg class="icon text-muted rail-footer-chevron" data-icon="inline-end" viewBox="0 0 24 24" aria-hidden="true"><path d="m7 15 5 5 5-5"/><path d="m7 9 5-5 5 5"/></svg>
+        </button>
+      </div>
+    </aside>
+
+    <!-- Main Workspace -->
+    <div class="workspace">
+      <header class="topbar">
+        <div class="topbar-left">
+          <button type="button" id="btn-sidebar-toggle" class="btn btn-ghost btn-icon-sm" data-slot="button" data-variant="ghost" data-size="icon-sm" aria-label="折叠或展开侧边栏" aria-expanded="true" title="折叠/展开侧边栏">
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M9 3v18"/></svg>
+          </button>
+          <div role="none" class="separator" data-slot="separator" data-orientation="vertical"></div>
+          <nav aria-label="breadcrumb" class="breadcrumb" data-slot="breadcrumb">
+            <ol class="breadcrumb-list" data-slot="breadcrumb-list">
+              <li class="breadcrumb-item" data-slot="breadcrumb-item">
+                <span id="topbar-group" class="breadcrumb-parent" data-slot="breadcrumb-link">监控概览</span>
+              </li>
+              <li class="breadcrumb-sep" data-slot="breadcrumb-separator" aria-hidden="true">
+                <svg class="icon" viewBox="0 0 24 24"><path d="m9 18 6-6-6-6"/></svg>
+              </li>
+              <li class="breadcrumb-item" data-slot="breadcrumb-item">
+                <h1 id="topbar-title" class="topbar-title" data-slot="breadcrumb-page" aria-current="page">汇总大看板</h1>
+              </li>
+            </ol>
+          </nav>
+          <button type="button" id="topbar-info" class="info-tip-btn" data-tip="365 天活跃热力图、连续天数与全局运行概览" aria-label="页面说明">
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/></svg>
+          </button>
+        </div>
+        <div class="topbar-actions">
+          <span id="topbar-sync-time" class="sync-clock mono">--</span>
+          <button type="button" id="btn-global-refresh" class="btn btn-outline btn-sm" data-slot="button" data-variant="outline" data-size="sm">
+            <svg id="refresh-icon" class="icon" data-icon="inline-start" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/></svg>
+            <span>刷新</span>
+          </button>
+        </div>
+      </header>
+
+      <main class="content-scroll">
+        <div class="page-container">
+
+          <!-- ================================================= -->
+          <!-- VIEW 1: OVERVIEW & 365-DAY ACTIVITY HEATMAP       -->
+          <!-- ================================================= -->
+          <section id="view-overview" class="view-panel">
+            <!-- 4-Column Symmetrical Dashboard-01 KPI Row -->
+            <div id="ov-kpi-grid" class="kpi-grid-4">
+              <div class="card kpi-card" data-slot="card">
+                <div class="card-header kpi-header" data-slot="card-header">
+                  <span class="kpi-label" data-slot="card-description">活跃天数 (365d)</span>
+                  <span id="ov-streak" class="badge badge-secondary card-action" data-slot="card-action">连续 -- 天</span>
+                </div>
+                <div class="card-content kpi-content" data-slot="card-content">
+                  <div id="ov-active-days" class="kpi-value mono" data-slot="card-title"><span data-slot="skeleton" class="skeleton skel-kpi"></span></div>
+                </div>
+                <div class="card-footer kpi-footer" data-slot="card-footer">
+                  <div id="ov-active-rate" class="kpi-sub">活跃率 --% · 最长 -- 天</div>
+                </div>
+              </div>
+
+              <div class="card kpi-card" data-slot="card">
+                <div class="card-header kpi-header" data-slot="card-header">
+                  <span class="kpi-label" data-slot="card-description">年度累计 Token</span>
+                  <span id="ov-cache-badge" class="badge badge-secondary card-action" data-slot="card-action">缓存 --%</span>
+                </div>
+                <div class="card-content kpi-content" data-slot="card-content">
+                  <div id="ov-total-tokens" class="kpi-value mono" data-slot="card-title"><span data-slot="skeleton" class="skeleton skel-kpi-wide"></span></div>
+                </div>
+                <div class="card-footer kpi-footer" data-slot="card-footer">
+                  <div id="ov-cache-rate" class="kpi-sub">日均活跃 --</div>
+                </div>
+              </div>
+
+              <div class="card kpi-card" data-slot="card">
+                <div class="card-header kpi-header" data-slot="card-header">
+                  <span class="kpi-label" data-slot="card-description">年度预估费用</span>
+                  <span class="badge badge-secondary card-action" data-slot="card-action">API 估算</span>
+                </div>
+                <div class="card-content kpi-content" data-slot="card-content">
+                  <div id="ov-total-cost" class="kpi-value mono" data-slot="card-title"><span data-slot="skeleton" class="skeleton skel-kpi-cost"></span></div>
+                </div>
+                <div class="card-footer kpi-footer" data-slot="card-footer">
+                  <div id="ov-total-req" class="kpi-sub">-- 次生成请求</div>
+                </div>
+              </div>
+
+              <div class="card kpi-card" data-slot="card">
+                <div class="card-header kpi-header" data-slot="card-header">
+                  <span class="kpi-label" data-slot="card-description">主力模型与峰值</span>
+                  <span id="ov-peak-day" class="badge badge-secondary card-action" data-slot="card-action">峰值 --</span>
+                </div>
+                <div class="card-content kpi-content" data-slot="card-content">
+                  <div id="ov-top-model" class="kpi-value kpi-value-text" data-slot="card-title"><span data-slot="skeleton" class="skeleton skel-kpi-text"></span></div>
+                </div>
+                <div class="card-footer kpi-footer" data-slot="card-footer">
+                  <div id="ov-top-model-sub" class="kpi-sub">占比 --% · 峰值 --</div>
+                </div>
+              </div>
+            </div>
+
+            <!-- 365-Day Activity Heatmap Card -->
+            <div class="card" data-slot="card">
+              <div class="card-header" data-slot="card-header">
+                <div class="card-title-block">
+                  <h2 class="card-title" data-slot="card-title">
+                    <span>活跃日期热力图</span>
+                    <button type="button" class="info-tip-btn" data-tip="点击任意有记录日期查看当天分时明细" aria-label="热力图说明">
+                      <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/></svg>
+                    </button>
+                  </h2>
+                  <div id="heatmap-range-sub" class="card-subtitle mono" data-slot="card-description">最近 365 天</div>
+                </div>
+                <div class="heatmap-legend card-action" data-slot="card-action">
+                  <span>低</span>
+                  <span class="heat-swatch heat-lv-0"></span>
+                  <span class="heat-swatch heat-lv-1"></span>
+                  <span class="heat-swatch heat-lv-2"></span>
+                  <span class="heat-swatch heat-lv-3"></span>
+                  <span class="heat-swatch heat-lv-4"></span>
+                  <span>高</span>
+                </div>
+              </div>
+              <div class="card-content" data-slot="card-content">
+                <div class="heatmap-wrap scroll-fade-x">
+                  <div class="heatmap-inner">
+                    <div id="heatmap-months" class="heatmap-months"></div>
+                    <div class="heatmap-body">
+                      <div class="heatmap-weekdays">
+                        <span></span><span>Mon</span><span></span><span>Wed</span><span></span><span>Fri</span><span></span>
+                      </div>
+                      <div id="heatmap-grid" class="heatmap-grid" role="grid" aria-label="年度活跃热力图"><span data-slot="skeleton" class="skeleton skel-heatmap"></span></div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Live Tasks, Monthly Trend & Top Models (3-Column Bottom Row) -->
+            <div class="ov-bottom-grid">
+              <div class="card ov-live-card" id="ov-live-strip" data-slot="card">
+                <div class="card-header" data-slot="card-header">
+                  <div class="card-title-block">
+                    <h2 class="card-title" data-slot="card-title">
+                      <span id="ov-live-dot" class="dot"></span>
+                      <span>实时任务动态</span>
+                    </h2>
+                    <span id="ov-live-counts" class="badge ov-live-counts-badge" data-slot="badge">检测中...</span>
+                  </div>
+                  <button type="button" class="btn btn-ghost btn-sm card-action" data-slot="button" data-variant="ghost" data-size="sm" data-jump="tasks">
+                    <span>多任务</span>
+                    <svg class="icon" data-icon="inline-end" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 18 6-6-6-6"/></svg>
+                  </button>
+                </div>
+                <div class="card-content" data-slot="card-content">
+                  <div id="ov-live-cards" class="ov-live-list"></div>
+                </div>
+              </div>
+
+              <div class="card" data-slot="card">
+                <div class="card-header" data-slot="card-header">
+                  <div class="card-title-block">
+                    <h2 class="card-title" data-slot="card-title">月度消耗趋势</h2>
+                  </div>
+                </div>
+                <div class="card-content" data-slot="card-content">
+                  <div class="hist-with-axis">
+                    <div id="ov-monthly-yaxis" class="hist-yaxis" aria-hidden="true"><span>--</span><span>--</span><span>0</span></div>
+                    <div class="hist-main">
+                      <div class="hist-wrap">
+                        <div class="hist-gridlines" aria-hidden="true">
+                          <span class="hist-gridline"></span>
+                          <span class="hist-gridline"></span>
+                          <span class="hist-gridline"></span>
+                        </div>
+                        <div id="ov-monthly-bars" class="hist-stage hist-stage-sm">
+                          <div class="skel-bar-row" aria-hidden="true">
+                            <span data-slot="skeleton" class="skeleton skel-bar" style="height:42%"></span>
+                            <span data-slot="skeleton" class="skeleton skel-bar" style="height:68%"></span>
+                            <span data-slot="skeleton" class="skeleton skel-bar" style="height:54%"></span>
+                            <span data-slot="skeleton" class="skeleton skel-bar" style="height:82%"></span>
+                            <span data-slot="skeleton" class="skeleton skel-bar" style="height:60%"></span>
+                            <span data-slot="skeleton" class="skeleton skel-bar" style="height:48%"></span>
+                          </div>
+                        </div>
+                        <div id="ov-monthly-axis" class="hist-xaxis"></div>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <div class="card" data-slot="card">
+                <div class="card-header" data-slot="card-header">
+                  <div class="card-title-block">
+                    <h2 class="card-title" data-slot="card-title">年度模型分布 Top 5</h2>
+                    <span id="ov-db-meta" class="card-subtitle mono" data-slot="card-description">-- 会话库</span>
+                  </div>
+                </div>
+                <div class="card-content" data-slot="card-content">
+                  <div id="ov-top-models-list" class="stack gap-3">
+                    <span data-slot="skeleton" class="skeleton skel-line"></span>
+                    <span data-slot="skeleton" class="skeleton skel-line skel-line-md"></span>
+                    <span data-slot="skeleton" class="skeleton skel-line skel-line-sm"></span>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <!-- ================================================= -->
+          <!-- VIEW 2: MULTI-TASK MONITOR KANBAN                 -->
+          <!-- ================================================= -->
+          <section id="view-tasks" class="view-panel" hidden>
+            <div class="toolbar">
+              <div class="row-wrap gap-2">
+                <span class="badge badge-running" data-slot="badge" id="tm-count-running">运行中 0</span>
+                <span class="badge badge-done" data-slot="badge" id="tm-count-unread">已完成未读 0</span>
+                <button type="button" class="info-tip-btn" data-tip="仅追踪运行中与已完成未读会话，开启自动刷新后每 5 秒同步" aria-label="同步说明">
+                  <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/></svg>
+                </button>
+              </div>
+              <div class="row-wrap gap-3">
+                <div class="field field-horizontal" data-slot="field" data-orientation="horizontal">
+                  <input type="checkbox" role="switch" id="tm-autopoll-chk" class="ui-switch" data-slot="switch" checked />
+                  <label class="field-label" data-slot="field-label" for="tm-autopoll-chk">自动刷新</label>
+                </div>
+                <div class="row gap-2">
+                  <button type="button" id="tm-mark-all-btn" class="btn btn-outline btn-sm" data-slot="button" data-variant="outline" data-size="sm">全部标为已读</button>
+                  <button type="button" id="tm-refresh-btn" class="btn btn-outline btn-sm" data-slot="button" data-variant="outline" data-size="sm">立即刷新</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="kanban-grid">
+              <!-- Column 1: Running Tasks -->
+              <div class="kanban-col">
+                <div class="kanban-col-head">
+                  <div class="kanban-col-title">
+                    <span class="dot pulse"></span>
+                    <span>正在运行中</span>
+                  </div>
+                  <span id="tm-col-running-num" class="badge badge-secondary" data-slot="badge">0</span>
+                </div>
+                <div id="tm-running-list" class="stack gap-3"></div>
+              </div>
+
+              <!-- Column 2: Completed & Unread -->
+              <div class="kanban-col">
+                <div class="kanban-col-head">
+                  <div class="kanban-col-title">
+                    <span class="dot done"></span>
+                    <span>已完成 · 待查收</span>
+                  </div>
+                  <span id="tm-col-unread-num" class="badge badge-secondary" data-slot="badge">0</span>
+                </div>
+                <div id="tm-unread-list" class="stack gap-3"></div>
+              </div>
+            </div>
+          </section>
+
+          <!-- ================================================= -->
+          <!-- VIEW 3: USAGE ANALYTICS                           -->
+          <!-- ================================================= -->
+          <section id="view-analytics" class="view-panel" hidden>
+            <!-- Flat Filter Toolbar (Height-aligned ToggleGroup + Outline Trigger) -->
+            <div class="toolbar">
+              <div class="row-wrap gap-2">
+                <div role="group" aria-label="统计时间范围" class="toggle-group" data-slot="toggle-group" data-variant="outline" id="an-range-tabs">
+                  <button type="button" class="toggle-group-item" data-slot="toggle-group-item" data-range="today" aria-pressed="true">今天</button>
+                  <button type="button" class="toggle-group-item" data-slot="toggle-group-item" data-range="yesterday" aria-pressed="false">昨天</button>
+                  <button type="button" class="toggle-group-item" data-slot="toggle-group-item" data-range="3d" aria-pressed="false">近 3 天</button>
+                  <button type="button" class="toggle-group-item" data-slot="toggle-group-item" data-range="7d" aria-pressed="false">近 7 天</button>
+                  <button type="button" class="toggle-group-item" data-slot="toggle-group-item" data-range="30d" aria-pressed="false">近 30 天</button>
+                </div>
+                <div class="cal-wrap">
+                  <button type="button" id="an-custom-range-btn" class="btn btn-outline" data-slot="button" data-variant="outline" aria-haspopup="dialog" aria-expanded="false">
+                    <svg class="icon" data-icon="inline-start" viewBox="0 0 24 24" aria-hidden="true"><rect width="18" height="18" x="3" y="4" rx="2"/><line x1="16" x2="16" y1="2" y2="6"/><line x1="8" x2="8" y1="2" y2="6"/><line x1="3" x2="21" y1="10" y2="10"/></svg>
+                    <span id="an-custom-range-label">自定义范围</span>
+                  </button>
+                </div>
+              </div>
+              <span id="an-range-badge" class="badge" data-slot="badge">--</span>
+            </div>
+
+            <!-- Primary 4 Usage KPIs -->
+            <div class="kpi-grid-4">
+              <div class="card kpi-card" data-slot="card">
+                <div class="card-header kpi-header" data-slot="card-header"><span class="kpi-label" data-slot="card-description">总用量</span></div>
+                <div class="card-content kpi-content" data-slot="card-content">
+                  <div id="an-total" class="kpi-value mono" data-slot="card-title"><span data-slot="skeleton" class="skeleton skel-kpi"></span></div>
+                </div>
+                <div class="card-footer kpi-footer" data-slot="card-footer">
+                  <div id="an-total-full" class="kpi-sub mono">--</div>
+                </div>
+              </div>
+              <div class="card kpi-card" data-slot="card">
+                <div class="card-header kpi-header" data-slot="card-header"><span class="kpi-label" data-slot="card-description">输入 Token</span></div>
+                <div class="card-content kpi-content" data-slot="card-content">
+                  <div id="an-input" class="kpi-value mono" data-slot="card-title"><span data-slot="skeleton" class="skeleton skel-kpi"></span></div>
+                </div>
+                <div class="card-footer kpi-footer" data-slot="card-footer">
+                  <div id="an-input-full" class="kpi-sub mono">--</div>
+                </div>
+              </div>
+              <div class="card kpi-card" data-slot="card">
+                <div class="card-header kpi-header" data-slot="card-header"><span class="kpi-label" data-slot="card-description">输出 Token</span></div>
+                <div class="card-content kpi-content" data-slot="card-content">
+                  <div id="an-output" class="kpi-value mono" data-slot="card-title"><span data-slot="skeleton" class="skeleton skel-kpi"></span></div>
+                </div>
+                <div class="card-footer kpi-footer" data-slot="card-footer">
+                  <div id="an-output-full" class="kpi-sub mono">--</div>
+                </div>
+              </div>
+              <div class="card kpi-card" data-slot="card">
+                <div class="card-header kpi-header" data-slot="card-header"><span class="kpi-label" data-slot="card-description">API 费用估算</span></div>
+                <div class="card-content kpi-content" data-slot="card-content">
+                  <div id="an-cost" class="kpi-value mono" data-slot="card-title"><span data-slot="skeleton" class="skeleton skel-kpi-cost"></span></div>
+                </div>
+                <div class="card-footer kpi-footer" data-slot="card-footer">
+                  <div id="an-reqs" class="kpi-sub">-- 次请求</div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Secondary 4 Performance Metric Strip -->
+            <div class="metric-strip">
+              <div class="metric-strip-cell">
+                <span class="kpi-label">缓存命中率</span>
+                <span id="an-cache" class="metric-strip-val mono">--%</span>
+              </div>
+              <div class="metric-strip-cell">
+                <span class="kpi-label">首字延迟 (TTFT)</span>
+                <span id="an-ttft" class="metric-strip-val mono">--</span>
+                <span id="an-ttft-sub" class="kpi-sub">--</span>
+              </div>
+              <div class="metric-strip-cell">
+                <span class="kpi-label">正文生成速度</span>
+                <span id="an-speed" class="metric-strip-val mono">--</span>
+                <span id="an-speed-sub" class="kpi-sub">--</span>
+              </div>
+              <div class="metric-strip-cell">
+                <span class="kpi-label">平均输入规模</span>
+                <span id="an-avg-in" class="metric-strip-val mono">--</span>
+                <span id="an-avg-sub" class="kpi-sub">--</span>
+              </div>
+            </div>
+
+            <!-- Interactive Bar Chart & Model Distribution -->
+            <div class="grid-65-35">
+              <div class="card" data-slot="card">
+                <div class="card-header" data-slot="card-header">
+                  <div class="card-title-block">
+                    <h2 class="card-title" data-slot="card-title">
+                      <span>本地生成记录汇总</span>
+                      <span id="an-hist-gran" class="badge badge-secondary" data-slot="badge">--</span>
+                      <button type="button" class="info-tip-btn" data-tip="悬停或点击柱体查看对应时段 Token 与费用明细" aria-label="图表说明">
+                        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/></svg>
+                      </button>
+                    </h2>
+                  </div>
+                  <div class="chart-kv-row mono card-action" data-slot="card-action">
+                    <div class="chart-kv"><span class="chart-kv-label">时段</span><span id="an-b-time" class="chart-kv-val">--</span></div>
+                    <div class="chart-kv"><span class="chart-kv-label">总计</span><span id="an-b-total" class="chart-kv-val">--</span></div>
+                    <div class="chart-kv"><span class="chart-kv-label">输入</span><span id="an-b-in" class="chart-kv-val">--</span></div>
+                    <div class="chart-kv"><span class="chart-kv-label">输出</span><span id="an-b-out" class="chart-kv-val">--</span></div>
+                    <div class="chart-kv"><span class="chart-kv-label">缓存</span><span id="an-b-cache" class="chart-kv-val">--</span></div>
+                    <div class="chart-kv"><span class="chart-kv-label">费用</span><span id="an-b-cost" class="chart-kv-val">$--</span></div>
+                  </div>
+                </div>
+                <div class="card-content" data-slot="card-content">
+                  <div class="hist-with-axis">
+                    <div id="an-hist-yaxis" class="hist-yaxis" aria-hidden="true"><span>--</span><span>--</span><span>0</span></div>
+                    <div class="hist-main">
+                      <div class="hist-wrap">
+                        <div class="hist-gridlines" aria-hidden="true">
+                          <span class="hist-gridline"></span>
+                          <span class="hist-gridline"></span>
+                          <span class="hist-gridline"></span>
+                        </div>
+                        <div id="an-hist-bars" class="hist-stage"></div>
+                        <div id="an-hist-axis" class="hist-xaxis"></div>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <div class="card" data-slot="card">
+                <div class="card-header" data-slot="card-header">
+                  <div class="card-title-block">
+                    <h2 class="card-title" data-slot="card-title">模型分布</h2>
+                  </div>
+                  <div class="tabs card-action" data-slot="tabs">
+                    <div role="tablist" aria-label="模型分布维度" class="tabs-list" data-slot="tabs-list" id="an-model-tabs">
+                      <button type="button" role="tab" id="tab-dist-tokens" class="tabs-trigger" data-slot="tabs-trigger" data-dist="tokens" aria-selected="true">Token</button>
+                      <button type="button" role="tab" id="tab-dist-cost" class="tabs-trigger" data-slot="tabs-trigger" data-dist="cost" aria-selected="false">费用</button>
+                    </div>
+                  </div>
+                </div>
+                <div class="card-content" data-slot="card-content">
+                  <div id="panel-dist-tokens" role="tabpanel" data-slot="tabs-content" aria-labelledby="tab-dist-tokens" class="stack gap-3"></div>
+                  <div id="panel-dist-cost" role="tabpanel" data-slot="tabs-content" aria-labelledby="tab-dist-cost" hidden>
+                    <div class="donut-layout">
+                      <div class="donut-box">
+                        <svg id="an-donut-svg" class="donut-svg" viewBox="0 0 120 120"></svg>
+                        <div class="donut-center">
+                          <span id="an-donut-cost" class="donut-total mono">$--</span>
+                          <span id="an-donut-sub" class="donut-label">预估总计</span>
+                        </div>
+                      </div>
+                      <div id="an-donut-legend" class="donut-legend"></div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Sortable Model Details Data Table -->
+            <div class="card" data-slot="card">
+              <div class="card-header card-header-tight" data-slot="card-header">
+                <div class="card-title-block">
+                  <h2 id="an-table-heading" class="card-title" data-slot="card-title">模型全量明细</h2>
+                </div>
+                <span id="an-model-count" class="badge badge-secondary card-action" data-slot="card-action">-- 个模型</span>
+              </div>
+              <div class="card-content" data-slot="card-content">
+                <div class="table-frame">
+                  <div class="table-region" role="region" aria-labelledby="an-table-heading" tabindex="0">
+                    <table id="an-model-table" class="data-table mono">
+                      <caption class="sr-only">按模型聚合的 Token 用量、缓存与费用估算明细</caption>
+                      <thead>
+                        <tr>
+                          <th scope="col" data-type="string"><button type="button" commandfor="an-model-table" command="--sort" data-sort-col="0"><span>模型</span><svg class="sort-icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path class="sort-icon-up" d="m7 9 5-5 5 5"/><path class="sort-icon-down" d="m7 15 5 5 5-5"/></svg></button></th>
+                          <th scope="col" data-type="number" aria-sort="descending"><button type="button" commandfor="an-model-table" command="--sort" data-sort-col="1"><span>总 Token</span><svg class="sort-icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path class="sort-icon-up" d="m7 9 5-5 5 5"/><path class="sort-icon-down" d="m7 15 5 5 5-5"/></svg></button></th>
+                          <th scope="col" data-type="number"><button type="button" commandfor="an-model-table" command="--sort" data-sort-col="2"><span>预估费用</span><svg class="sort-icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path class="sort-icon-up" d="m7 9 5-5 5 5"/><path class="sort-icon-down" d="m7 15 5 5 5-5"/></svg></button></th>
+                          <th scope="col" data-type="number"><button type="button" commandfor="an-model-table" command="--sort" data-sort-col="3"><span>输入</span><svg class="sort-icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path class="sort-icon-up" d="m7 9 5-5 5 5"/><path class="sort-icon-down" d="m7 15 5 5 5-5"/></svg></button></th>
+                          <th scope="col" data-type="number"><button type="button" commandfor="an-model-table" command="--sort" data-sort-col="4"><span>缓存</span><svg class="sort-icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path class="sort-icon-up" d="m7 9 5-5 5 5"/><path class="sort-icon-down" d="m7 15 5 5 5-5"/></svg></button></th>
+                          <th scope="col" data-type="number"><button type="button" commandfor="an-model-table" command="--sort" data-sort-col="5"><span>输出</span><svg class="sort-icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path class="sort-icon-up" d="m7 9 5-5 5 5"/><path class="sort-icon-down" d="m7 15 5 5 5-5"/></svg></button></th>
+                          <th scope="col" data-type="number"><button type="button" commandfor="an-model-table" command="--sort" data-sort-col="6"><span>请求数</span><svg class="sort-icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path class="sort-icon-up" d="m7 9 5-5 5 5"/><path class="sort-icon-down" d="m7 15 5 5 5-5"/></svg></button></th>
+                        </tr>
+                      </thead>
+                      <tbody id="an-model-tbody"></tbody>
+                    </table>
+                  </div>
+                </div>
+              </div>
+              <div id="table-sort-status" role="status" class="sr-only"></div>
+            </div>
+          </section>
+
+          <!-- ================================================= -->
+          <!-- VIEW 4: ACCOUNTS & QUOTAS MATRIX                  -->
+          <!-- ================================================= -->
+          <section id="view-accounts" class="view-panel" hidden>
+            <div class="card" data-slot="card">
+              <div class="card-header" data-slot="card-header">
+                <div class="row gap-3 min-w-0">
+                  <div class="avatar avatar-lg mono" data-slot="avatar" data-size="lg">
+                    <span id="ac-avatar" class="avatar-fallback" data-slot="avatar-fallback">?</span>
+                  </div>
+                  <div class="stack gap-1 min-w-0">
+                    <div class="row gap-2 min-w-0">
+                      <span id="ac-email" class="mono font-semibold truncate">未连接账户</span>
+                      <span id="ac-plan" class="badge badge-secondary" data-slot="badge" hidden>--</span>
+                    </div>
+                    <div id="ac-credits" class="card-subtitle mono" data-slot="card-description">正在读取实时配额...</div>
+                  </div>
+                </div>
+                <div class="row gap-2 shrink-0 card-action" data-slot="card-action">
+                  <button type="button" id="ac-refresh-btn" class="btn btn-primary btn-sm" data-slot="button" data-variant="default" data-size="sm">刷新额度</button>
+                </div>
+              </div>
+              <div class="card-content" data-slot="card-content">
+                <div id="ac-notice" class="alert alert-warn" role="alert" data-slot="alert" hidden></div>
+                <div id="ac-quota-groups" class="quota-groups-grid"></div>
+              </div>
+            </div>
+
+            <!-- Flat Section Header + Independent Account Cards (No Card-in-Card) -->
+            <div class="section-header">
+              <h2 class="section-title">已保存账号快照 <span id="ac-saved-count" class="badge badge-secondary" data-slot="badge">0</span></h2>
+            </div>
+            <div id="ac-accounts-grid" class="accounts-grid"></div>
+          </section>
+
+          <!-- ================================================= -->
+          <!-- VIEW 5: SESSIONS INSPECTOR (MASTER-DETAIL)        -->
+          <!-- ================================================= -->
+          <section id="view-sessions" class="view-panel" hidden>
+            <div class="sessions-split">
+              <div class="sessions-sidebar-card" data-slot="card">
+                <div class="stack gap-2">
+                  <div class="input-group" data-slot="input-group">
+                    <span class="input-group-addon" data-slot="input-group-addon" aria-hidden="true">
+                      <svg class="icon" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+                    </span>
+                    <input type="search" id="se-search" class="input-group-input" data-slot="input-group-control" placeholder="搜索会话标题或工作区..." aria-label="搜索会话" />
+                  </div>
+                  <div class="row-between text-xs text-muted">
+                    <span id="se-list-count">最近会话</span>
+                    <button type="button" id="se-reload-list" class="btn btn-ghost btn-sm" data-slot="button" data-variant="ghost" data-size="sm">刷新</button>
+                  </div>
+                </div>
+                <div id="se-list" class="session-list"></div>
+              </div>
+
+              <div id="se-detail-pane" class="stack gap-4 min-w-0">
+                <!-- Session Overview Card -->
+                <div class="card" data-slot="card">
+                  <div class="card-header" data-slot="card-header">
+                    <div class="card-title-block">
+                      <h2 id="se-title" class="card-title truncate" data-slot="card-title">请选择左侧会话</h2>
+                      <div id="se-meta-sub" class="card-subtitle mono truncate" data-slot="card-description">--</div>
+                    </div>
+                    <div class="row gap-2 shrink-0 card-action" data-slot="card-action">
+                      <span id="se-usage-badge" class="badge" data-slot="badge">--%</span>
+                      <button type="button" id="se-copy-jump-btn" class="btn btn-outline btn-sm" data-slot="button" data-variant="outline" data-size="sm">打开 / 复制链接</button>
+                    </div>
+                  </div>
+
+                  <div class="card-content" data-slot="card-content">
+                    <div class="row-between gap-2 session-tokens-row">
+                      <div class="row gap-2">
+                        <span id="se-cur-tokens" class="kpi-value mono">--</span>
+                        <span class="mono text-muted">/ <span id="se-max-tokens">--</span></span>
+                      </div>
+                      <div id="se-cost-pill" class="session-cost-pill mono" tabindex="0">
+                        <span class="session-cost-label">预估</span>
+                        <span id="se-cost-val" class="session-cost-val">$--</span>
+                        <svg class="icon icon-xs text-muted" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/></svg>
+                      </div>
+                    </div>
+
+                    <div class="stacked-bar" id="se-stacked-bar">
+                      <div id="se-seg-sys" class="stacked-seg seg-1"></div>
+                      <div id="se-seg-tool" class="stacked-seg seg-2"></div>
+                      <div id="se-seg-user" class="stacked-seg seg-3"></div>
+                      <div id="se-seg-model" class="stacked-seg seg-4"></div>
+                    </div>
+
+                    <div class="metric-strip">
+                      <div class="metric-strip-cell"><span class="kpi-label">Prompt 缓存命中</span><span id="se-cache-ratio" class="metric-strip-val mono">--%</span></div>
+                      <div class="metric-strip-cell"><span class="kpi-label">单次未缓存输入</span><span id="se-uncached" class="metric-strip-val mono">--</span></div>
+                      <div class="metric-strip-cell"><span class="kpi-label">累积生成输出</span><span id="se-output" class="metric-strip-val mono">--</span></div>
+                      <div class="metric-strip-cell"><span class="kpi-label">剩余可用空间</span><span id="se-remaining" class="metric-strip-val mono">--</span></div>
+                    </div>
+
+                    <div role="none" class="separator" data-slot="separator" data-orientation="horizontal"></div>
+
+                    <div class="perf-inline-bar mono">
+                      <span>正文 <strong id="se-body-speed">--</strong> tok/s</span>
+                      <span>总速 <strong id="se-total-speed">--</strong> tok/s</span>
+                      <span>首字 <strong id="se-ttft">--</strong> s</span>
+                      <span>累计耗时 <strong id="se-latency">--</strong></span>
+                    </div>
+                  </div>
+                </div>
+
+                <!-- Wide Smooth AreaChart Card -->
+                <div class="card" data-slot="card">
+                  <div class="card-header card-header-tight" data-slot="card-header">
+                    <div class="card-title-block">
+                      <h2 class="card-title" data-slot="card-title">上下文轮次增长曲线</h2>
+                      <span id="se-tl-stats" class="card-subtitle mono" data-slot="card-description">--</span>
+                    </div>
+                  </div>
+                  <div class="card-content" data-slot="card-content">
+                    <div class="timeline-stage" id="se-timeline-stage">
+                      <svg id="se-timeline-svg"></svg>
+                      <div id="se-timeline-empty" class="timeline-empty-overlay" hidden></div>
+                    </div>
+                    <div id="se-compactions-strip" class="compactions-strip" hidden></div>
+                  </div>
+                </div>
+
+                <!-- Breakdown + Tools Side-by-Side -->
+                <div class="grid-2">
+                  <div class="card" data-slot="card">
+                    <div class="card-header card-header-tight" data-slot="card-header">
+                      <h2 class="card-title" data-slot="card-title">上下文构成明细</h2>
+                    </div>
+                    <div class="card-content" data-slot="card-content">
+                      <div id="se-breakdown-list" class="stack gap-3"></div>
+                    </div>
+                  </div>
+                  <div class="card" data-slot="card">
+                    <div class="card-header card-header-tight" data-slot="card-header">
+                      <h2 class="card-title" data-slot="card-title">工具调用分布</h2>
+                      <span id="se-tool-total" class="badge badge-secondary card-action" data-slot="card-action">-- 次</span>
+                    </div>
+                    <div class="card-content" data-slot="card-content">
+                      <div id="se-tools-list" class="stack gap-2 tools-scroll-box"></div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <!-- ================================================= -->
+          <!-- VIEW 6: SYSTEM, CONTEXT UNLOCK & OTA UPDATER      -->
+          <!-- ================================================= -->
+          <section id="view-system" class="view-panel" hidden>
+            <div class="grid-2">
+              <!-- Context Unlock Workbench -->
+              <div class="card" data-slot="card">
+                <div class="card-header" data-slot="card-header">
+                  <div class="card-title-block">
+                    <h2 class="card-title" data-slot="card-title">
+                      <span>上下文门禁解锁与预算管理</span>
+                      <button type="button" class="info-tip-btn" data-tip="解除 Cortex 256K 上下文截断限制，并配置各模型目标上下文档位" aria-label="解锁说明">
+                        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/></svg>
+                      </button>
+                    </h2>
+                  </div>
+                  <span id="sy-unlock-badge" class="badge card-action" data-slot="card-action">检测中...</span>
+                </div>
+
+                <div class="card-content" data-slot="card-content">
+                  <fieldset class="field-set" data-slot="field-set">
+                    <legend class="field-legend" data-slot="field-legend" data-variant="label">目标上下文档位</legend>
+                    <div id="sy-preset-group" class="radio-card-grid" data-slot="radio-group" role="radiogroup" aria-label="目标上下文档位">
+                      <button type="button" class="radio-card" role="radio" data-preset="256k" aria-checked="false">
+                        <div class="radio-card-top">
+                          <span class="radio-card-size mono">256K</span>
+                          <span class="radio-indicator" aria-hidden="true"></span>
+                        </div>
+                        <span class="badge badge-secondary fit-badge" data-slot="badge">1.0x 基准</span>
+                        <span class="text-xs text-muted">官方默认窗口</span>
+                      </button>
+                      <button type="button" class="radio-card" role="radio" data-preset="512k" aria-checked="true">
+                        <div class="radio-card-top">
+                          <span class="radio-card-size mono">512K</span>
+                          <span class="radio-indicator" aria-hidden="true"></span>
+                        </div>
+                        <span class="badge badge-secondary fit-badge" data-slot="badge">~1.3x 消耗</span>
+                        <span class="text-xs text-muted">均衡扩展推荐</span>
+                      </button>
+                      <button type="button" class="radio-card" role="radio" data-preset="900k" aria-checked="false">
+                        <div class="radio-card-top">
+                          <span class="radio-card-size mono">900K</span>
+                          <span class="radio-indicator" aria-hidden="true"></span>
+                        </div>
+                        <span class="badge badge-secondary fit-badge" data-slot="badge">~1.8x 消耗</span>
+                        <span class="text-xs text-muted">长上下文分析</span>
+                      </button>
+                      <button type="button" class="radio-card" role="radio" data-preset="dynamic" aria-checked="false">
+                        <div class="radio-card-top">
+                          <span class="radio-card-size mono">动态上限</span>
+                          <span class="radio-indicator" aria-hidden="true"></span>
+                        </div>
+                        <span class="badge badge-secondary fit-badge" data-slot="badge">完整窗口</span>
+                        <span class="text-xs text-muted">解除 256K 硬钳制</span>
+                      </button>
+                    </div>
+                  </fieldset>
+
+                  <div class="target-list">
+                    <div class="target-row">
+                      <div class="stack gap-1 min-w-0">
+                        <span class="text-sm font-medium">桌面端 Language Server</span>
+                        <span id="sy-desktop-path" class="mono text-xs text-muted truncate">--</span>
+                      </div>
+                      <span id="sy-desktop-badge" class="badge shrink-0" data-slot="badge">--</span>
+                    </div>
+                    <div class="target-row">
+                      <div class="stack gap-1 min-w-0">
+                        <span class="text-sm font-medium">agy CLI 终端</span>
+                        <span id="sy-cli-path" class="mono text-xs text-muted truncate">--</span>
+                      </div>
+                      <span id="sy-cli-badge" class="badge shrink-0" data-slot="badge">--</span>
+                    </div>
+                  </div>
+
+                  <div id="sy-log-card" class="terminal-card" hidden>
+                    <div class="terminal-head">
+                      <span class="mono">Execution Output</span>
+                      <button type="button" id="sy-copy-log" class="btn btn-ghost btn-xs" data-slot="button" data-variant="ghost" data-size="xs">复制</button>
+                    </div>
+                    <div id="sy-log-box" class="console-box"></div>
+                  </div>
+
+                  <div class="unlock-safety-notice" role="note">
+                    <svg class="icon icon-sm shrink-0" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/></svg>
+                    <span><strong>安全提示：</strong>官方现已全面支持 512K 上下文。本着维护客户端二进制完整性与保护账号安全的原则，在 512K 满足日常需求的情况下，不建议再执行 900K 解锁。</span>
+                  </div>
+                </div>
+
+                <div class="card-footer" data-slot="card-footer">
+                  <button type="button" id="sy-restore-btn" class="btn btn-destructive btn-sm" data-slot="button" data-variant="destructive" data-size="sm">还原备份</button>
+                  <div class="row gap-2">
+                    <button type="button" id="sy-recheck-btn" class="btn btn-outline btn-sm" data-slot="button" data-variant="outline" data-size="sm">重新检测</button>
+                    <button type="button" id="sy-unlock-btn" class="btn btn-primary btn-sm" data-slot="button" data-variant="default" data-size="sm">执行解锁</button>
+                  </div>
+                </div>
+              </div>
+
+              <!-- OTA Update Workbench -->
+              <div class="card" data-slot="card">
+                <div class="card-header" data-slot="card-header">
+                  <div class="card-title-block">
+                    <h2 class="card-title" data-slot="card-title">版本更新管理</h2>
+                    <div class="card-subtitle mono" data-slot="card-description">lbyxiaolizi/agy-context</div>
+                  </div>
+                  <span id="sy-ver-badge" class="badge card-action" data-slot="card-action">检测中...</span>
+                </div>
+
+                <div class="card-content" data-slot="card-content">
+                  <div class="version-compare">
+                    <div class="stack gap-1">
+                      <span class="text-xs text-muted">当前安装</span>
+                      <span id="sy-curr-ver" class="mono font-semibold ver-num">v--</span>
+                    </div>
+                    <svg class="icon text-muted" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg>
+                    <div class="stack gap-1 ver-col-right">
+                      <span class="text-xs text-muted">最新发布</span>
+                      <span id="sy-latest-ver" class="mono font-semibold ver-num">v--</span>
+                    </div>
+                  </div>
+
+                  <div class="terminal-card">
+                    <div class="terminal-head">
+                      <span>Release Notes</span>
+                      <span id="sy-release-date" class="mono">--</span>
+                    </div>
+                    <div id="sy-changelog" class="console-box console-box-tall">正在检查版本信息...</div>
+                  </div>
+                </div>
+
+                <div class="card-footer" data-slot="card-footer">
+                  <button type="button" id="sy-open-repo" class="btn btn-outline btn-sm" data-slot="button" data-variant="outline" data-size="sm">GitHub 仓库</button>
+                  <div class="row gap-2">
+                    <button type="button" id="sy-check-update" class="btn btn-outline btn-sm" data-slot="button" data-variant="outline" data-size="sm">检查更新</button>
+                    <button type="button" id="sy-apply-update" class="btn btn-primary btn-sm" data-slot="button" data-variant="default" data-size="sm" hidden>一键热升级</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </section>
+
+        </div>
+      </main>
+    </div>
+  </div>
+
+  <!-- Restart App Confirmation AlertDialog (Light Dismiss + Top-Layer Motion) -->
+  <dialog id="restart-dialog" class="ui-dialog" data-slot="alert-dialog-content" closedby="any" aria-labelledby="dlg-title">
+    <div class="dialog-head" data-slot="alert-dialog-header">
+      <h2 id="dlg-title" class="dialog-title" data-slot="alert-dialog-title">重启 Antigravity 使账号生效</h2>
+      <p class="dialog-desc" data-slot="alert-dialog-description">
+        已切换至账号 <strong id="dlg-target-acct" class="mono dialog-target-acct">--</strong>，需要重启 Antigravity 客户端完成会话与凭证切换。
+      </p>
+      <div id="dlg-error" role="alert" data-slot="alert" data-variant="destructive" class="alert alert-crit dialog-error-msg" hidden></div>
+    </div>
+    <div class="dialog-footer" data-slot="alert-dialog-footer">
+      <button type="button" id="dlg-cancel" class="btn btn-outline btn-sm" data-slot="button" data-variant="outline" data-size="sm">稍后手动重启</button>
+      <button type="button" id="dlg-confirm" class="btn btn-primary btn-sm" data-slot="button" data-variant="default" data-size="sm">立即重启</button>
+    </div>
+  </dialog>
+
+  <!-- Single-Flow Range Calendar Popover -->
+  <div id="an-calendar-popover" class="cal-popover" role="dialog" aria-label="自定义统计日期范围" hidden>
+    <div class="cal-head">
+      <button type="button" id="an-cal-prev" class="btn btn-ghost btn-icon-sm" data-slot="button" data-variant="ghost" data-size="icon-sm" aria-label="上一月">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg>
+      </button>
+      <span id="an-cal-month" class="cal-month-title">--</span>
+      <button type="button" id="an-cal-next" class="btn btn-ghost btn-icon-sm" data-slot="button" data-variant="ghost" data-size="icon-sm" aria-label="下一月">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 18 6-6-6-6"/></svg>
+      </button>
+    </div>
+    <div class="cal-weekdays"><span>一</span><span>二</span><span>三</span><span>四</span><span>五</span><span>六</span><span>日</span></div>
+    <div id="an-cal-grid" class="cal-grid" role="grid"></div>
+    <div class="cal-presets">
+      <button type="button" class="btn btn-outline btn-xs" data-slot="button" data-variant="outline" data-size="xs" data-cal-preset="yesterday">昨天</button>
+      <button type="button" class="btn btn-outline btn-xs" data-slot="button" data-variant="outline" data-size="xs" data-cal-preset="3d">近 3 天</button>
+      <button type="button" class="btn btn-outline btn-xs" data-slot="button" data-variant="outline" data-size="xs" data-cal-preset="14d">近 14 天</button>
+      <button type="button" class="btn btn-outline btn-xs" data-slot="button" data-variant="outline" data-size="xs" data-cal-preset="month">本月</button>
+    </div>
+  </div>
+
+  <div id="floating-tip" role="tooltip" data-slot="tooltip-content"></div>
+  <div id="toast" role="status" aria-live="polite" data-slot="toast"></div>
+
+  <script>/* __INLINE_JS__ */</script>
+</body>
+</html>

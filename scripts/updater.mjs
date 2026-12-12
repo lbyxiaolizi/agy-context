@@ -12,10 +12,15 @@ import http from 'node:http';
 import cp from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { getLanguageServerAuth } from './context-analyzer.mjs';
+import {
+  callSidecarApi,
+  readSidecarRuntime,
+  clearPendingMcpRefresh
+} from './sidecar-bridge.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const PLUGIN_ROOT = path.resolve(__dirname, '..');
-export const GITHUB_REPO = 'q1uuuu/agy-context';
+export const GITHUB_REPO = 'lbyxiaolizi/agy-context';
 
 /**
  * Compares two Semver version strings (e.g. "1.1.0" vs "1.0.0")
@@ -189,7 +194,7 @@ export async function checkForUpdates() {
   let releaseName = `v${currentVersion}`;
   let changelog = '';
   let releaseDate = '';
-  let downloadUrl = `https://github.com/${GITHUB_REPO}/archive/refs/heads/main.zip`;
+  let downloadUrl = `https://github.com/${GITHUB_REPO}/archive/refs/heads/master.zip`;
   let htmlUrl = `https://github.com/${GITHUB_REPO}`;
 
   // 1. Primary Channel: GitHub Releases API
@@ -224,8 +229,8 @@ export async function checkForUpdates() {
   // 2. Secondary Channel: jsDelivr / Raw plugin.json (Fast and immune to API rate-limit)
   if (!apiSuccess) {
     const cdnCandidates = [
-      `https://cdn.jsdelivr.net/gh/${GITHUB_REPO}@main/plugin.json`,
-      `https://raw.githubusercontent.com/${GITHUB_REPO}/main/plugin.json`
+      `https://cdn.jsdelivr.net/gh/${GITHUB_REPO}@master/plugin.json`,
+      `https://raw.githubusercontent.com/${GITHUB_REPO}/master/plugin.json`
     ];
 
     for (const cdnUrl of cdnCandidates) {
@@ -236,7 +241,7 @@ export async function checkForUpdates() {
           if (remotePlugin.version) {
             latestVersion = remotePlugin.version.replace(/^v/, '');
             releaseName = `v${latestVersion}`;
-            downloadUrl = `https://github.com/${GITHUB_REPO}/archive/refs/heads/main.zip`;
+            downloadUrl = `https://github.com/${GITHUB_REPO}/archive/refs/heads/master.zip`;
             changelog = '常规性能提升与稳定性优化。';
             break;
           }
@@ -288,214 +293,483 @@ export function extractArchive(zipPath, destDir) {
 }
 
 /**
- * Recursively copies directory contents
+ * Recursively copies directory contents, filtering out VCS, caches, and dev-only files when runtimeOnly=true
  * @param {string} src
  * @param {string} dest
+ * @param {{ runtimeOnly?: boolean, relBase?: string }} [options]
  */
-function copyDirSync(src, dest) {
+function copyDirSync(src, dest, { runtimeOnly = false, relBase = '' } = {}) {
   if (!fs.existsSync(dest)) fs.mkdirSync(dest, { recursive: true });
   const entries = fs.readdirSync(src, { withFileTypes: true });
+  const skipDevPaths = new Set([
+    'mcp-app/src',
+    'mcp-app/vendor',
+    'assets/preview.jpg',
+    'assets/preview-modal.jpg',
+    'assets/logo.png',
+    'assets/logo-readme.svg',
+    'scripts/build-artifact.mjs',
+    'scripts/build-mcp-app.mjs'
+  ]);
 
   for (const entry of entries) {
+    if (
+      entry.name === '.git' ||
+      entry.name === '.update_tmp' ||
+      entry.name === '__pycache__' ||
+      entry.name === '.DS_Store' ||
+      entry.name.endsWith('.pyc')
+    ) {
+      continue;
+    }
+
+    const relPath = relBase ? `${relBase}/${entry.name}` : entry.name;
+    if (runtimeOnly) {
+      if (skipDevPaths.has(relPath)) continue;
+      if (relPath === 'rules' || relPath === 'skills' || relPath === 'scripts/agy-patch.py') continue;
+      if (entry.name.endsWith('.test.mjs')) continue;
+      if (process.platform !== 'win32' && relPath === 'scripts/native-token-scanner.ps1') continue;
+    }
+
     const srcPath = path.join(src, entry.name);
     const destPath = path.join(dest, entry.name);
 
-    if (entry.name === '.git' || entry.name === '.update_tmp') continue;
-
     if (entry.isDirectory()) {
-      copyDirSync(srcPath, destPath);
+      copyDirSync(srcPath, destPath, { runtimeOnly, relBase: relPath });
     } else {
       fs.copyFileSync(srcPath, destPath);
     }
   }
 }
 
-/**
- * Restarts the Sidecar service via Antigravity Connect-RPC or detached process spawn
- */
-export async function restartSidecarService() {
-  const auth = await getLanguageServerAuth(true);
+function sendLsJsonRpc(cand, methodName, bodyObj, timeoutMs = 3000) {
+  return new Promise((resolve) => {
+    const client = cand.protocol === 'https' ? https : http;
+    const payload = JSON.stringify(bodyObj);
+    const req = client.request({
+      hostname: '127.0.0.1',
+      port: cand.port,
+      path: `/exa.language_server_pb.LanguageServerService/${methodName}`,
+      method: 'POST',
+      rejectUnauthorized: false,
+      timeout: timeoutMs,
+      headers: {
+        'Content-Type': 'application/json',
+        'Connect-Protocol-Version': '1',
+        'x-codeium-csrf-token': cand.csrf,
+        'Content-Length': Buffer.byteLength(payload)
+      }
+    }, (res) => {
+      res.resume();
+      resolve(res.statusCode >= 200 && res.statusCode < 300);
+    });
+    req.on('error', () => resolve(false));
+    req.on('timeout', () => { req.destroy(); resolve(false); });
+    req.write(payload);
+    req.end();
+  });
+}
 
-  if (auth && auth.port && auth.csrf) {
-    const makeRpc = (action) => new Promise((resolve) => {
-      const payload = JSON.stringify({
-        sidecarId: 'agy-context/context-panel',
-        action
-      });
-
-      const req = https.request({
+function spawnDetachedSidecarRpcSequence(cand, actions, delayBetweenMs = 600) {
+  const helperCode = `
+    const http = require('http');
+    const https = require('https');
+    const cfg = JSON.parse(process.env.AGY_RELOAD_CFG || '{}');
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+    const call = (method, body) => new Promise((resolve) => {
+      const client = cfg.protocol === 'https' ? https : http;
+      const payload = JSON.stringify(body);
+      const req = client.request({
         hostname: '127.0.0.1',
-        port: auth.port,
-        path: '/exa.language_server_pb.LanguageServerService/ManageSidecar',
+        port: cfg.port,
+        path: '/exa.language_server_pb.LanguageServerService/' + method,
         method: 'POST',
         rejectUnauthorized: false,
         timeout: 3000,
         headers: {
           'Content-Type': 'application/json',
-          'x-codeium-csrf-token': auth.csrf,
+          'Connect-Protocol-Version': '1',
+          'x-codeium-csrf-token': cfg.csrf || '',
           'Content-Length': Buffer.byteLength(payload)
         }
-      }, () => resolve(true));
-
+      }, (res) => { res.resume(); resolve(res.statusCode >= 200 && res.statusCode < 300); });
       req.on('error', () => resolve(false));
       req.on('timeout', () => { req.destroy(); resolve(false); });
       req.write(payload);
       req.end();
     });
+    (async () => {
+      await sleep(150);
+      for (let i = 0; i < (cfg.steps || []).length; i++) {
+        const s = cfg.steps[i];
+        await call(s.method, s.body);
+        if (i + 1 < cfg.steps.length && s.waitMs) await sleep(s.waitMs);
+      }
+    })().catch(() => {});
+  `;
 
-    try {
-      await makeRpc('SIDECAR_ACTION_DISABLE');
-      await new Promise(r => setTimeout(r, 600));
-      await makeRpc('SIDECAR_ACTION_ENABLE');
-      return true;
-    } catch (e) {}
-  }
-
-  // Fallback: spawn background process and exit self
   try {
-    const serverScript = path.join(PLUGIN_ROOT, 'sidecars', 'context-panel', 'server.mjs');
-    const child = cp.spawn(process.execPath, [serverScript], {
+    const child = cp.spawn(process.execPath, ['-e', helperCode], {
       detached: true,
       stdio: 'ignore',
-      cwd: path.dirname(serverScript),
-      env: { ...process.env }
+      windowsHide: true,
+      env: {
+        ...process.env,
+        ELECTRON_RUN_AS_NODE: '1',
+        AGY_RELOAD_CFG: JSON.stringify({
+          port: cand.port,
+          protocol: cand.protocol || 'http',
+          csrf: cand.csrf || '',
+          steps: actions.map((a, idx) => ({
+            ...a,
+            waitMs: idx + 1 < actions.length ? delayBetweenMs : 0
+          }))
+        })
+      }
     });
     child.unref();
-
-    setTimeout(() => {
-      process.exit(0);
-    }, 500);
     return true;
-  } catch (e) {
+  } catch {
     return false;
   }
 }
 
 /**
- * Executes a full atomic one-click update workflow
- * @param {Function} [onProgress]
- * @returns {Promise<{success: boolean, message: string, oldVersion: string, newVersion: string}>}
+ * Refreshes MCP servers via Antigravity Connect-RPC.
+ * Tries full config rescan `{}` first so newly re-added plugins (e.g. after uninstall -> install)
+ * re-register mcp_config.json, then falls back to targeted serverName refresh.
  */
-export async function applyOneClickUpdate(onProgress = () => {}) {
-  const currentVersion = getLocalVersion();
-  const updateInfo = await checkForUpdates();
+export async function refreshMcpServerViaLs(cand) {
+  if (!cand?.port || !cand?.csrf) return false;
+  if (await sendLsJsonRpc(cand, 'RefreshMcpServers', {})) {
+    return true;
+  }
+  return sendLsJsonRpc(cand, 'RefreshMcpServers', { serverName: 'agy-context_dashboard' });
+}
 
-  if (!updateInfo.downloadUrl) {
-    throw new Error('未找到有效的更新包下载地址');
+/**
+ * Restarts (or stops) Sidecar & MCP App services via Antigravity Connect-RPC.
+ * Safe to invoke from inside the Sidecar process itself (detaches DISABLE->ENABLE
+ * so Sidecar termination never aborts ENABLE or RefreshMcpServers).
+ */
+export async function restartSidecarService({ allowSelfRespawn = true, mode = 'restart', skipMcp = false } = {}) {
+  const serverScript = path.join(PLUGIN_ROOT, 'sidecars', 'context-panel', 'server.mjs');
+  const normPath = (p) => process.platform === 'win32' ? path.resolve(p).toLowerCase() : path.resolve(p);
+  const isSidecarProcess = normPath(process.argv[1] || '') === normPath(serverScript);
+
+  const auth = await getLanguageServerAuth(true);
+  const candidates = auth?.candidates?.length
+    ? auth.candidates
+    : (auth?.port ? [{ port: auth.port, protocol: auth.protocol || 'http', csrf: auth.csrf || '' }] : []);
+
+  let mcpRefreshed = false;
+  let sidecarManaged = false;
+
+  for (const cand of candidates) {
+    if (!cand.port || !cand.csrf) continue;
+    try {
+      if (mode === 'refresh-mcp') {
+        mcpRefreshed = await refreshMcpServerViaLs(cand);
+        if (mcpRefreshed) return true;
+        continue;
+      }
+
+      if (mode === 'stop') {
+        if (!skipMcp) {
+          mcpRefreshed = await refreshMcpServerViaLs(cand);
+        }
+        const disabled1 = await sendLsJsonRpc(cand, 'ManageSidecar', { sidecarId: 'agy-context/context-panel', action: 'SIDECAR_ACTION_DISABLE' });
+        const disabled2 = await sendLsJsonRpc(cand, 'ManageSidecar', { sidecarId: 'agy-context', action: 'SIDECAR_ACTION_DISABLE' });
+        if (disabled1 || disabled2 || mcpRefreshed) return true;
+        continue;
+      }
+
+      // Always refresh MCP server BEFORE restarting Sidecar so in-process Sidecar calls complete cleanly
+      if (!skipMcp && !mcpRefreshed) {
+        mcpRefreshed = await refreshMcpServerViaLs(cand);
+        if (mcpRefreshed) clearPendingMcpRefresh();
+      }
+
+      if (isSidecarProcess) {
+        // Test if ManageSidecar RPC is supported before relying on detached DISABLE->ENABLE
+        const probeOk = await sendLsJsonRpc(cand, 'ManageSidecar', { sidecarId: 'agy-context/context-panel', action: 'SIDECAR_ACTION_ENABLE' });
+        if (probeOk) {
+          sidecarManaged = spawnDetachedSidecarRpcSequence(cand, [
+            { method: 'ManageSidecar', body: { sidecarId: 'agy-context/context-panel', action: 'SIDECAR_ACTION_DISABLE' } },
+            { method: 'ManageSidecar', body: { sidecarId: 'agy-context/context-panel', action: 'SIDECAR_ACTION_ENABLE' } }
+          ], 650);
+          if (sidecarManaged) return true;
+        }
+      } else {
+        const disabled = await sendLsJsonRpc(cand, 'ManageSidecar', { sidecarId: 'agy-context/context-panel', action: 'SIDECAR_ACTION_DISABLE' });
+        if (disabled) {
+          await new Promise(r => setTimeout(r, 650));
+        }
+        const enabled = await sendLsJsonRpc(cand, 'ManageSidecar', { sidecarId: 'agy-context/context-panel', action: 'SIDECAR_ACTION_ENABLE' });
+        if (disabled || enabled) {
+          sidecarManaged = true;
+          return true;
+        }
+      }
+    } catch {}
   }
 
-  const tmpDir = path.join(PLUGIN_ROOT, '.update_tmp');
+  if (mode === 'refresh-mcp') {
+    return Boolean(mcpRefreshed);
+  }
+
+  // When running inside the Sidecar process itself and ManageSidecar RPC didn't handle restart,
+  // exit cleanly so Antigravity's Sidecar supervisor ("restart_policy": "always") respawns it with fresh code.
+  if (mode === 'restart' && allowSelfRespawn && isSidecarProcess && !sidecarManaged) {
+    setTimeout(() => {
+      process.exit(0);
+    }, 120);
+    return true;
+  }
+
+  return mcpRefreshed || sidecarManaged;
+}
+
+/**
+ * Invoked by install/uninstall scripts (both inside Antigravity and from external terminals)
+ * to restart or stop Sidecar + MCP App services reliably.
+ * @param {{ mode?: 'restart'|'stop', waitForSidecarMs?: number }} [options]
+ * @returns {Promise<{ ok: boolean, method?: string, sidecarOk?: boolean, mcpOk?: boolean, reason?: string }>}
+ */
+export async function reloadPluginServices({ mode = 'restart', waitForSidecarMs = 0 } = {}) {
+  const auth = await getLanguageServerAuth(true);
+  const candidates = auth?.candidates?.length
+    ? auth.candidates
+    : (auth?.port ? [{ port: auth.port, protocol: auth.protocol || 'http', csrf: auth.csrf || '' }] : []);
+
+  let mcpOk = false;
+  let sidecarOk = false;
+  let usedLsRpc = false;
+
+  for (const cand of candidates) {
+    if (!cand.port || !cand.csrf) continue;
+    try {
+      if (mode === 'stop') {
+        const d1 = await sendLsJsonRpc(cand, 'ManageSidecar', { sidecarId: 'agy-context/context-panel', action: 'SIDECAR_ACTION_DISABLE' });
+        const d2 = await sendLsJsonRpc(cand, 'ManageSidecar', { sidecarId: 'agy-context', action: 'SIDECAR_ACTION_DISABLE' });
+        mcpOk = await refreshMcpServerViaLs(cand);
+        sidecarOk = Boolean(d1 || d2);
+        if (sidecarOk || mcpOk) {
+          usedLsRpc = true;
+          break;
+        }
+      } else {
+        const disabled = await sendLsJsonRpc(cand, 'ManageSidecar', { sidecarId: 'agy-context/context-panel', action: 'SIDECAR_ACTION_DISABLE' });
+        if (disabled) {
+          await new Promise(r => setTimeout(r, 650));
+        }
+        const enabled = await sendLsJsonRpc(cand, 'ManageSidecar', { sidecarId: 'agy-context/context-panel', action: 'SIDECAR_ACTION_ENABLE' });
+        mcpOk = await refreshMcpServerViaLs(cand);
+        if (mcpOk) clearPendingMcpRefresh();
+        sidecarOk = Boolean(enabled || disabled);
+        if (sidecarOk || mcpOk) {
+          usedLsRpc = true;
+          break;
+        }
+      }
+    } catch {}
+  }
+
+  // If LS RPC couldn't reach Sidecar (e.g. external terminal without env vars, or ManageSidecar unavailable),
+  // ask our running Sidecar daemon via authenticated local bridge to restart itself (and MCP if not yet refreshed).
+  if (!sidecarOk || !mcpOk) {
+    const bridged = await callSidecarApi('/api/plugin/reload', {
+      method: 'POST',
+      body: { mode, skipMcp: mcpOk },
+      timeoutMs: 4000
+    });
+    if (bridged && bridged.success) {
+      return {
+        ok: true,
+        method: usedLsRpc ? 'ls-rpc+sidecar-bridge' : 'sidecar-bridge',
+        sidecarOk: true,
+        mcpOk: mcpOk || Boolean(bridged.mcpRefreshed ?? true)
+      };
+    }
+  }
+
+  if (usedLsRpc) {
+    return { ok: true, method: 'ls-rpc', sidecarOk, mcpOk };
+  }
+
+  // After uninstall -> install, Antigravity's directory watcher takes a moment to respawn Sidecar.
+  // Poll for the new runtime descriptor and trigger non-destructive MCP refresh via the Sidecar bridge.
+  const waitBudgetMs = Math.max(0, Number(waitForSidecarMs) || 0);
+  if (mode === 'restart' && waitBudgetMs > 0) {
+    const deadline = Date.now() + waitBudgetMs;
+    while (Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 500));
+      if (!readSidecarRuntime()) continue;
+      const bridged = await callSidecarApi('/api/plugin/reload', {
+        method: 'POST',
+        body: { mode: 'refresh-mcp' },
+        timeoutMs: 4000
+      });
+      if (bridged && bridged.success) {
+        clearPendingMcpRefresh();
+        return {
+          ok: true,
+          method: 'sidecar-bridge-delayed',
+          sidecarOk: true,
+          mcpOk: true
+        };
+      }
+    }
+  }
+
+  return { ok: false, reason: 'ls_unreachable' };
+}
+
+/**
+ * Executes a full atomic one-click update workflow
+ * @param {Function} [onProgress]
+ * @param {{ allowSelfRespawn?: boolean }} [options]
+ * @returns {Promise<{success: boolean, message: string, oldVersion: string, newVersion: string}>}
+ */
+let updateInFlight = false;
+
+export async function applyOneClickUpdate(onProgress = () => {}, { allowSelfRespawn = true } = {}) {
+  if (updateInFlight) {
+    throw new Error('当前已有升级任务正在执行，请勿重复操作');
+  }
+  updateInFlight = true;
+
+  // Use a unique per-run directory under system temp so Antigravity's plugin watcher
+  // never holds handles inside our working dir and Windows DELETE_PENDING paths never collide.
+  const tmpDir = path.join(os.tmpdir(), `agy-context-update-${process.pid}-${Date.now()}`);
   const zipPath = path.join(tmpDir, 'package.zip');
   const extractDir = path.join(tmpDir, 'extracted');
   const backupDir = path.join(tmpDir, 'backup');
 
-  // Prepare clean working dir
-  if (fs.existsSync(tmpDir)) {
-    try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch (e) {}
-  }
-  fs.mkdirSync(tmpDir, { recursive: true });
-
-  // 1. Download
-  onProgress({ stage: 'downloading', percent: 10, message: '正在下载最新版本...' });
-  let downloadSuccess = false;
   try {
-    await downloadFile(updateInfo.downloadUrl, zipPath, p => {
-      onProgress({ stage: 'downloading', percent: Math.round(10 + p * 0.5), message: `下载中 (${p}%)...` });
-    });
-    downloadSuccess = true;
-  } catch (err) {
-    // Try download accelerator proxy
+    const currentVersion = getLocalVersion();
+    const updateInfo = await checkForUpdates();
+
+    if (!updateInfo.downloadUrl) {
+      throw new Error('未找到有效的更新包下载地址');
+    }
+
+    fs.mkdirSync(tmpDir, { recursive: true });
+
+    // 1. Download (official GitHub HTTPS only — never route privileged plugin code through unverified proxies)
+    onProgress({ stage: 'downloading', percent: 10, message: '正在从 GitHub 下载最新版本...' });
     try {
-      const proxyUrl = `https://ghproxy.net/${updateInfo.downloadUrl}`;
-      await downloadFile(proxyUrl, zipPath, p => {
-        onProgress({ stage: 'downloading', percent: Math.round(10 + p * 0.5), message: `通过镜像节点下载中 (${p}%)...` });
+      await downloadFile(updateInfo.downloadUrl, zipPath, p => {
+        onProgress({ stage: 'downloading', percent: Math.round(10 + p * 0.5), message: `下载中 (${p}%)...` });
       });
-      downloadSuccess = true;
-    } catch (proxyErr) {
-      throw new Error(`下载更新失败: ${err.message}`);
+    } catch (err) {
+      throw new Error(`下载更新失败: ${err.message}（可手动前往 ${updateInfo.htmlUrl} 下载）`);
     }
-  }
 
-  // 2. Extract
-  onProgress({ stage: 'extracting', percent: 65, message: '正在解压并校验安装包...' });
-  extractArchive(zipPath, extractDir);
+    // 2. Extract
+    onProgress({ stage: 'extracting', percent: 65, message: '正在解压并校验安装包...' });
+    extractArchive(zipPath, extractDir);
 
-  // Locate extracted source directory (skip top-level wrapper if exists)
-  let sourceDir = extractDir;
-  const items = fs.readdirSync(extractDir);
-  for (const item of items) {
-    const candidate = path.join(extractDir, item);
-    if (fs.statSync(candidate).isDirectory() && fs.existsSync(path.join(candidate, 'plugin.json'))) {
-      sourceDir = candidate;
-      break;
-    }
-  }
-
-  if (!fs.existsSync(path.join(sourceDir, 'plugin.json'))) {
-    throw new Error('更新包损坏：未找到核心配置文件 plugin.json');
-  }
-
-  // Read new version from extracted bundle
-  const newPluginData = JSON.parse(fs.readFileSync(path.join(sourceDir, 'plugin.json'), 'utf8'));
-  const newVersion = newPluginData.version || updateInfo.latestVersion;
-
-  // 3. Backup current files
-  onProgress({ stage: 'installing', percent: 80, message: '备份当前版本并原子覆写...' });
-  fs.mkdirSync(backupDir, { recursive: true });
-  const criticalItems = ['scripts', 'sidecars', 'assets', 'plugin.json', 'install.sh', 'install.ps1', 'uninstall.sh', 'uninstall.ps1', 'README.md'];
-  for (const item of criticalItems) {
-    const src = path.join(PLUGIN_ROOT, item);
-    if (fs.existsSync(src)) {
-      const dest = path.join(backupDir, item);
-      if (fs.statSync(src).isDirectory()) {
-        copyDirSync(src, dest);
-      } else {
-        fs.copyFileSync(src, dest);
+    // Locate extracted source directory (skip top-level wrapper if exists)
+    let sourceDir = extractDir;
+    const items = fs.readdirSync(extractDir);
+    for (const item of items) {
+      const candidate = path.join(extractDir, item);
+      if (fs.statSync(candidate).isDirectory() && fs.existsSync(path.join(candidate, 'plugin.json'))) {
+        sourceDir = candidate;
+        break;
       }
     }
-  }
 
-  // 4. Overwrite with new files
-  try {
-    copyDirSync(sourceDir, PLUGIN_ROOT);
-  } catch (err) {
-    // Rollback from backup on error
+    if (!fs.existsSync(path.join(sourceDir, 'plugin.json'))) {
+      throw new Error('更新包损坏：未找到核心配置文件 plugin.json');
+    }
+
+    // Read new version from extracted bundle
+    const newPluginData = JSON.parse(fs.readFileSync(path.join(sourceDir, 'plugin.json'), 'utf8'));
+    const newVersion = newPluginData.version || updateInfo.latestVersion;
+
+    // 3. Backup current files
+    onProgress({ stage: 'installing', percent: 80, message: '备份当前版本并原子覆写...' });
+    fs.mkdirSync(backupDir, { recursive: true });
+    const criticalItems = ['scripts', 'sidecars', 'mcp-app', 'assets', 'plugin.json', 'mcp_config.json', 'install.sh', 'install.ps1', 'uninstall.sh', 'uninstall.ps1', 'README.md'];
     for (const item of criticalItems) {
-      const bSrc = path.join(backupDir, item);
-      if (fs.existsSync(bSrc)) {
-        const rDest = path.join(PLUGIN_ROOT, item);
-        if (fs.statSync(bSrc).isDirectory()) {
-          copyDirSync(bSrc, rDest);
+      const src = path.join(PLUGIN_ROOT, item);
+      if (fs.existsSync(src)) {
+        const dest = path.join(backupDir, item);
+        if (fs.statSync(src).isDirectory()) {
+          copyDirSync(src, dest);
         } else {
-          fs.copyFileSync(bSrc, rDest);
+          fs.copyFileSync(src, dest);
         }
       }
     }
-    throw new Error(`文件更新失败，已安全回滚: ${err.message}`);
-  }
 
-  // 4.1 Clean obsolete directories from older versions (e.g. rules, redundant scripts)
-  const obsoleteDirs = ['rules', path.join('sidecars', 'context-panel', 'scripts')];
-  for (const obs of obsoleteDirs) {
-    const obsPath = path.join(PLUGIN_ROOT, obs);
-    if (fs.existsSync(obsPath)) {
-      try { fs.rmSync(obsPath, { recursive: true, force: true }); } catch (_) {}
+    // 4. Overwrite with new files (trim dev-only files when updating an installed runtime bundle)
+    const isDevRepo = fs.existsSync(path.join(PLUGIN_ROOT, '.git'));
+    try {
+      copyDirSync(sourceDir, PLUGIN_ROOT, { runtimeOnly: !isDevRepo });
+    } catch (err) {
+      // Rollback from backup on error
+      for (const item of criticalItems) {
+        const bSrc = path.join(backupDir, item);
+        if (fs.existsSync(bSrc)) {
+          const rDest = path.join(PLUGIN_ROOT, item);
+          if (fs.statSync(bSrc).isDirectory()) {
+            copyDirSync(bSrc, rDest);
+          } else {
+            fs.copyFileSync(bSrc, rDest);
+          }
+        }
+      }
+      throw new Error(`文件更新失败，已安全回滚: ${err.message}`);
     }
+
+    // 4.1 Clean obsolete directories & dead files from older versions (including legacy PLUGIN_ROOT/.update_tmp)
+    const obsoletePaths = [
+      '.update_tmp',
+      'rules',
+      'skills',
+      path.join('scripts', 'agy-patch.py'),
+      path.join('sidecars', 'context-panel', 'scripts'),
+      path.join('scripts', '__pycache__'),
+      path.join('mcp-app', 'vendor', 'ext-apps.mjs'),
+      path.join('scripts', 'build-artifact.mjs'),
+      path.join('assets', 'logo.png')
+    ];
+    if (!isDevRepo) {
+      obsoletePaths.push(
+        path.join('mcp-app', 'src'),
+        path.join('mcp-app', 'vendor'),
+        path.join('scripts', 'build-mcp-app.mjs'),
+        path.join('assets', 'preview.jpg'),
+        path.join('assets', 'preview-modal.jpg'),
+        path.join('assets', 'logo-readme.svg')
+      );
+    }
+    for (const obs of obsoletePaths) {
+      const obsPath = path.join(PLUGIN_ROOT, obs);
+      if (fs.existsSync(obsPath)) {
+        try { fs.rmSync(obsPath, { recursive: true, force: true, maxRetries: 2, retryDelay: 100 }); } catch (_) {}
+      }
+    }
+
+    // 5. Trigger Restart
+    onProgress({ stage: 'restarting', percent: 95, message: '正在热重载后台服务...' });
+    setTimeout(() => {
+      restartSidecarService({ allowSelfRespawn }).catch(() => {});
+    }, 800);
+
+    return {
+      success: true,
+      message: `已成功升级至 v${newVersion}`,
+      oldVersion: currentVersion,
+      newVersion
+    };
+  } finally {
+    updateInFlight = false;
+    try {
+      fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+    } catch (_) {}
   }
-
-  // Clean temp directory
-  try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch (e) {}
-
-  // 5. Trigger Restart
-  onProgress({ stage: 'restarting', percent: 95, message: '正在热重载后台服务...' });
-  setTimeout(() => {
-    restartSidecarService().catch(() => {});
-  }, 800);
-
-  return {
-    success: true,
-    message: `已成功升级至 v${newVersion}`,
-    oldVersion: currentVersion,
-    newVersion
-  };
 }
