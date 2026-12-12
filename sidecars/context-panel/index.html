@@ -6,7 +6,6 @@
   <title>Antigravity Context & Token Inspector</title>
   <script src="/preload.js"></script>
   <!-- Google Antigravity 2.0 Official Font System (Locally cached CSS + non-blocking fallback) -->
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <style id="agy-google-fonts">/* __AGY_GOOGLE_FONTS_CSS__ */</style>
   <script>
     (function () {
@@ -18,7 +17,7 @@
       document.head.appendChild(link);
     })();
   </script>
-  <script src="https://www.gstatic.com/antigravity/web/dev/tailwindcss.min.js"></script>
+  <link rel="stylesheet" href="/sidecar.css">
   <link rel="stylesheet" href="/theme.css">
   <style>
     /* Shared theme tokens are loaded from /theme.css (assets/theme.css) */
@@ -178,10 +177,37 @@
       filter: brightness(1.14);
     }
 
+    :root[data-theme="light"] #session-bar-fill .token-bar-segment:hover {
+      filter: brightness(0.86) contrast(1.08);
+    }
+
     @media (prefers-color-scheme: light) {
-      #session-bar-fill .token-bar-segment:hover {
+      :root:not([data-theme="dark"]):not(.dark) #session-bar-fill .token-bar-segment:hover {
         filter: brightness(0.86) contrast(1.08);
       }
+    }
+
+    .sidecar-sort-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 3px;
+      background: transparent;
+      border: none;
+      padding: 0;
+      font: inherit;
+      color: inherit;
+      cursor: pointer;
+    }
+    .sidecar-sort-btn:hover,
+    th[aria-sort] .sidecar-sort-btn {
+      color: var(--foreground);
+    }
+    .sidecar-sort-btn .sort-arrow {
+      font-size: 9px;
+      opacity: 0.45;
+    }
+    th[aria-sort] .sidecar-sort-btn .sort-arrow {
+      opacity: 1;
     }
 
     .no-scrollbar {
@@ -310,23 +336,25 @@
     }
     .range-tablist {
       display: flex;
-      flex-wrap: nowrap;
+      flex-wrap: wrap;
       align-items: center;
       gap: 0.25rem;
       min-width: 0;
     }
-    @container (max-width: 340px) {
+    @container (max-width: 400px) {
       .range-bar-label {
         display: none;
       }
       .range-tablist {
         width: 100%;
       }
+    }
+    @container (max-width: 340px) {
       .range-tablist > .range-btn {
-        flex: 1 1 0%;
+        flex: 0 1 auto;
         justify-content: center;
-        padding-left: 0.3rem;
-        padding-right: 0.3rem;
+        padding-left: 0.4rem;
+        padding-right: 0.4rem;
         text-align: center;
         min-width: 0;
       }
@@ -523,8 +551,8 @@
     <header class="flex flex-nowrap items-center justify-between gap-2 pb-3 border-b border-[var(--border)] min-w-0">
       <div class="flex items-center shrink-0">
         <!-- Brand Logo & Version Update Pill -->
-        <button id="version-btn" onclick="toggleUpdatePopover(event)" class="px-2 py-1 text-xs rounded-lg border border-[var(--border)] bg-[var(--onyx-key)] hover:bg-[var(--card-hover)] text-[var(--muted-foreground)] hover:text-[var(--foreground)] font-mono flex items-center gap-1.5 shadow-[var(--onyx-key-shadow)] transition select-none active:scale-95 whitespace-nowrap">
-          <svg class="size-4 shrink-0 text-[var(--foreground)]" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-label="q1u logo">
+        <button id="version-btn" type="button" aria-haspopup="dialog" aria-expanded="false" onclick="toggleUpdatePopover(event)" class="px-2 py-1 text-xs rounded-lg border border-[var(--border)] bg-[var(--onyx-key)] hover:bg-[var(--card-hover)] text-[var(--muted-foreground)] hover:text-[var(--foreground)] font-mono flex items-center gap-1.5 shadow-[var(--onyx-key-shadow)] transition select-none active:scale-95 whitespace-nowrap">
+          <svg class="size-4 shrink-0 text-[var(--foreground)]" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-label="agy-context logo">
             <path d="M 18.56 18.14 L 13.3 21.18 Q 12 21.93 10.7 21.18 L 4.7 17.72 Q 3.4 16.97 3.4 15.47 L 3.4 8.53 Q 3.4 7.03 4.7 6.28 L 10.7 2.82 Q 12 2.07 13.3 2.82 L 19.3 6.28 Q 20.6 7.03 20.6 8.53 L 20.6 15.69 Q 20.6 16.97 19.5 16.33 L 12.17 12.1" />
             <path d="M 14.95 15.55 L 12.78 16.8 Q 12 17.25 11.22 16.8 L 8.23 15.08 Q 7.45 14.63 7.45 13.73 L 7.45 10.27 Q 7.45 9.37 8.23 8.92 L 11.22 7.2 Q 12 6.75 12.78 7.2 L 15.77 8.92 Q 16.55 9.37 16.55 10.27 L 16.55 14.63" />
           </svg>
@@ -534,8 +562,8 @@
       </div>
 
       <div class="flex items-center justify-end gap-2 min-w-0 flex-1">
-        <!-- Active Account & Dual Quota Pill (Hover/Click opens #account-popover) -->
-        <button id="header-account-pill" onclick="toggleAccountPopover()" class="hidden px-2.5 py-1 text-xs rounded-lg border border-[var(--border)] bg-[var(--onyx-key)] hover:bg-[var(--card-hover)] text-[var(--foreground)] font-mono flex items-center gap-1.5 shadow-[var(--onyx-key-shadow)] transition select-none active:scale-95 whitespace-nowrap min-w-0 max-w-full">
+        <!-- Active Account & Dual Quota Pill (Click toggles #account-popover) -->
+        <button id="header-account-pill" type="button" aria-haspopup="dialog" aria-expanded="false" onclick="toggleAccountPopover()" class="hidden px-2.5 py-1 text-xs rounded-lg border border-[var(--border)] bg-[var(--onyx-key)] hover:bg-[var(--card-hover)] text-[var(--foreground)] font-mono flex items-center gap-1.5 shadow-[var(--onyx-key-shadow)] transition select-none active:scale-95 whitespace-nowrap min-w-0 max-w-full">
           <span id="header-account-dot" class="size-1.5 rounded-full shrink-0" style="background-color: var(--status-ok);"></span>
           <span id="header-account-label" class="min-w-0 truncate text-[11px]">--</span>
           <span id="header-account-pct" class="text-[11px] font-semibold shrink-0 text-[var(--foreground)]">--%</span>
@@ -561,6 +589,11 @@
     <!-- VIEW 1: SINGLE CONVERSATION CONTEXT GAUGE  -->
     <!-- ========================================== -->
     <div id="view-session" class="flex flex-col gap-4 is-loading">
+
+      <div id="session-error-banner" role="alert" class="hidden rounded-xl border border-[var(--status-crit)] bg-[var(--status-crit-soft)] px-3 py-2 text-xs font-mono text-[var(--foreground)] flex items-center justify-between gap-2">
+        <span id="session-error-text" class="min-w-0 break-words">--</span>
+        <button type="button" onclick="fetchSessionContext()" class="px-2 py-0.5 rounded-md border border-[var(--border)] bg-[var(--onyx-key)] hover:bg-[var(--card-hover)] text-[11px] shrink-0">重试</button>
+      </div>
 
       <!-- Context Window Overview Island Card -->
       <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-3.5 sm:p-4 flex flex-col gap-3">
@@ -870,12 +903,19 @@
     <!-- ========================================== -->
     <div id="view-global" class="hidden flex flex-col gap-4 is-loading">
 
+      <div id="global-error-banner" role="alert" class="hidden rounded-xl border border-[var(--status-crit)] bg-[var(--status-crit-soft)] px-3 py-2 text-xs font-mono text-[var(--foreground)] flex items-center justify-between gap-2">
+        <span id="global-error-text" class="min-w-0 break-words">--</span>
+        <button type="button" onclick="fetchGlobalTokens(true)" class="px-2 py-0.5 rounded-md border border-[var(--border)] bg-[var(--onyx-key)] hover:bg-[var(--card-hover)] text-[11px] shrink-0">重试</button>
+      </div>
+
       <!-- Range Filter Selector Bar (Island Style) -->
       <div class="range-bar-host bg-[var(--card)] border border-[var(--border)] rounded-xl px-2.5 sm:px-3.5 py-2">
         <div class="range-bar-inner text-xs">
           <span class="range-bar-label text-[11px] text-[var(--muted-foreground)] mr-0.5 shrink-0 whitespace-nowrap">统计范围</span>
           <div role="tablist" aria-label="统计时间范围" class="range-tablist bg-[var(--onyx-well)] p-1 rounded-lg border border-[var(--border-subtle)] max-w-full">
             <button type="button" role="tab" aria-selected="true" onclick="setRange('today')" id="range-today" class="range-btn active px-2 sm:px-2.5 py-0.5 rounded-md text-[11px] transition whitespace-nowrap inline-flex items-center">今天</button>
+            <button type="button" role="tab" aria-selected="false" onclick="setRange('yesterday')" id="range-yesterday" class="range-btn px-2 sm:px-2.5 py-0.5 rounded-md text-[11px] transition whitespace-nowrap inline-flex items-center">昨天</button>
+            <button type="button" role="tab" aria-selected="false" onclick="setRange('3d')" id="range-3d" class="range-btn px-2 sm:px-2.5 py-0.5 rounded-md text-[11px] transition whitespace-nowrap inline-flex items-center">近 3 天</button>
             <button type="button" role="tab" aria-selected="false" onclick="setRange('7d')" id="range-7d" class="range-btn px-2 sm:px-2.5 py-0.5 rounded-md text-[11px] transition whitespace-nowrap inline-flex items-center">近 7 天</button>
             <button type="button" role="tab" aria-selected="false" onclick="setRange('30d')" id="range-30d" class="range-btn px-2 sm:px-2.5 py-0.5 rounded-md text-[11px] transition whitespace-nowrap inline-flex items-center">近 30 天</button>
             <button type="button" role="tab" aria-selected="false" aria-haspopup="dialog" aria-expanded="false" onclick="toggleCustomCalendarPopover(event)" id="range-custom" class="range-btn px-2 sm:px-2.5 py-0.5 rounded-md text-[11px] transition whitespace-nowrap inline-flex items-center gap-1 min-w-0">
@@ -1090,15 +1130,16 @@
           <span id="model-count-label" class="text-[11px] text-[var(--muted-foreground)] font-mono">-- 个模型</span>
         </div>
         <div class="onyx-scroll-x pb-2">
-          <table class="min-w-full w-max text-left text-xs font-mono border-collapse">
+          <table id="sidecar-model-table" class="min-w-full w-max text-left text-xs font-mono border-collapse">
             <thead>
               <tr class="text-[11px] uppercase text-[var(--muted-foreground)] border-b border-[var(--border)]">
-                <th class="pb-2 pr-5 font-medium whitespace-nowrap text-left">模型</th>
-                <th class="pb-2 px-3 font-medium whitespace-nowrap text-right">预估费用</th>
-                <th class="pb-2 px-3 font-medium whitespace-nowrap text-right">总 Token</th>
-                <th class="pb-2 px-3 font-medium whitespace-nowrap text-right">输入</th>
-                <th class="pb-2 px-3 font-medium whitespace-nowrap text-right">输出</th>
-                <th class="pb-2 pl-3 pr-1 font-medium whitespace-nowrap text-right">请求</th>
+                <th class="pb-2 pr-5 font-medium whitespace-nowrap text-left" data-sort-col="model"><button type="button" class="sidecar-sort-btn" onclick="sortSidecarModelTable('model')"><span>模型</span><span class="sort-arrow" aria-hidden="true">↕</span></button></th>
+                <th class="pb-2 px-3 font-medium whitespace-nowrap text-right" data-sort-col="cost"><button type="button" class="sidecar-sort-btn" onclick="sortSidecarModelTable('cost')"><span>预估费用</span><span class="sort-arrow" aria-hidden="true">↕</span></button></th>
+                <th class="pb-2 px-3 font-medium whitespace-nowrap text-right" data-sort-col="total" aria-sort="descending"><button type="button" class="sidecar-sort-btn" onclick="sortSidecarModelTable('total')"><span>总 Token</span><span class="sort-arrow" aria-hidden="true">↓</span></button></th>
+                <th class="pb-2 px-3 font-medium whitespace-nowrap text-right" data-sort-col="input"><button type="button" class="sidecar-sort-btn" onclick="sortSidecarModelTable('input')"><span>输入</span><span class="sort-arrow" aria-hidden="true">↕</span></button></th>
+                <th class="pb-2 px-3 font-medium whitespace-nowrap text-right" data-sort-col="cache"><button type="button" class="sidecar-sort-btn" onclick="sortSidecarModelTable('cache')"><span>缓存</span><span class="sort-arrow" aria-hidden="true">↕</span></button></th>
+                <th class="pb-2 px-3 font-medium whitespace-nowrap text-right" data-sort-col="output"><button type="button" class="sidecar-sort-btn" onclick="sortSidecarModelTable('output')"><span>输出</span><span class="sort-arrow" aria-hidden="true">↕</span></button></th>
+                <th class="pb-2 pl-3 pr-1 font-medium whitespace-nowrap text-right" data-sort-col="requests"><button type="button" class="sidecar-sort-btn" onclick="sortSidecarModelTable('requests')"><span>请求</span><span class="sort-arrow" aria-hidden="true">↕</span></button></th>
               </tr>
             </thead>
             <tbody id="model-table-body" class="divide-y divide-[var(--border-subtle)]">
@@ -1107,6 +1148,8 @@
           </table>
         </div>
       </div>
+
+    </div>
 
     <!-- ========================================== -->
     <!-- VIEW 3: KERNEL SETTINGS (Context Unlock & Built-in Prompt Editor) -->
@@ -1266,6 +1309,171 @@
     let currentModelTab = 'tokens';
     let globalDataCache = null;
     let sessionDataCache = null;
+    let sidecarModelSort = { col: 'total', dir: 'desc' };
+
+    // ==========================================
+    // Dynamic Theme Synchronization (URL / Host / localStorage / OS)
+    // ==========================================
+    let sidecarThemeOverride = null;
+
+    function normalizeThemeValue(val) {
+      if (!val) return null;
+      const s = String(val).toLowerCase();
+      if (s === 'light' || s.includes('light')) return 'light';
+      if (s === 'dark' || s.includes('dark') || s.includes('black')) return 'dark';
+      return null;
+    }
+
+    function applySidecarTheme(theme) {
+      if (theme !== 'light' && theme !== 'dark') return;
+      document.documentElement.setAttribute('data-theme', theme);
+      document.documentElement.classList.toggle('dark', theme === 'dark');
+      document.documentElement.style.colorScheme = theme;
+    }
+
+    function resolveSidecarTheme() {
+      if (sidecarThemeOverride) return sidecarThemeOverride;
+      try {
+        const urlTheme = normalizeThemeValue(new URLSearchParams(window.location.search).get('theme'));
+        if (urlTheme) return urlTheme;
+      } catch {}
+      const sdkTheme = normalizeThemeValue(window.sidecar && window.sidecar.theme);
+      if (sdkTheme) return sdkTheme;
+      try {
+        const stored = normalizeThemeValue(localStorage.getItem('agy-context-theme'));
+        if (stored) return stored;
+      } catch {}
+      if (document.body) {
+        const attrTheme = normalizeThemeValue(
+          document.body.getAttribute('data-vscode-theme-kind') ||
+          document.documentElement.getAttribute('data-theme')
+        );
+        if (attrTheme) return attrTheme;
+        if (document.body.classList.contains('vscode-light')) return 'light';
+        if (document.body.classList.contains('vscode-dark') || document.body.classList.contains('vscode-high-contrast')) return 'dark';
+      }
+      if (typeof window.matchMedia === 'function') {
+        return window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark';
+      }
+      return 'dark';
+    }
+
+    function initSidecarTheme() {
+      applySidecarTheme(resolveSidecarTheme());
+      if (typeof window.matchMedia === 'function') {
+        const mq = window.matchMedia('(prefers-color-scheme: light)');
+        const onChange = () => {
+          if (!sidecarThemeOverride) applySidecarTheme(resolveSidecarTheme());
+        };
+        if (typeof mq.addEventListener === 'function') mq.addEventListener('change', onChange);
+        else if (typeof mq.addListener === 'function') mq.addListener(onChange);
+      }
+      if (window.sidecar && typeof window.sidecar.onThemeChanged === 'function') {
+        try {
+          window.sidecar.onThemeChanged((t) => {
+            const norm = normalizeThemeValue(t && t.theme ? t.theme : t);
+            if (norm) {
+              sidecarThemeOverride = norm;
+              applySidecarTheme(norm);
+            }
+          });
+        } catch {}
+      }
+      window.addEventListener('message', (e) => {
+        const msg = e && e.data;
+        if (!msg || typeof msg !== 'object') return;
+        let nextTheme = null;
+        if (msg.method === 'ui/notifications/host-context-changed' && msg.params && msg.params.theme) {
+          nextTheme = normalizeThemeValue(msg.params.theme);
+        } else if ((msg.type === 'theme-changed' || msg.type === 'agy-theme' || msg.kind === 'theme') && msg.theme) {
+          nextTheme = normalizeThemeValue(msg.theme);
+        }
+        if (nextTheme) {
+          sidecarThemeOverride = nextTheme;
+          applySidecarTheme(nextTheme);
+        }
+      });
+      window.addEventListener('storage', (e) => {
+        if (e && e.key === 'agy-context-theme') {
+          const norm = normalizeThemeValue(e.newValue);
+          if (norm) {
+            sidecarThemeOverride = norm;
+            applySidecarTheme(norm);
+          } else {
+            sidecarThemeOverride = null;
+            applySidecarTheme(resolveSidecarTheme());
+          }
+        }
+      });
+      if (typeof MutationObserver === 'function' && document.body) {
+        const mo = new MutationObserver(() => {
+          if (!sidecarThemeOverride) applySidecarTheme(resolveSidecarTheme());
+        });
+        mo.observe(document.body, { attributes: true, attributeFilter: ['class', 'data-vscode-theme-kind'] });
+      }
+    }
+
+    // ==========================================
+    // Unified Sidecar Auth & Fetch Wrapper
+    // ==========================================
+    function getSidecarToken() {
+      if (window.__AGY_SIDECAR_TOKEN__) return String(window.__AGY_SIDECAR_TOKEN__);
+      if (window.sidecar && window.sidecar.token) return String(window.sidecar.token);
+      try {
+        return new URLSearchParams(window.location.search).get('token') || '';
+      } catch {
+        return '';
+      }
+    }
+
+    function normalizeHeadersObj(raw) {
+      const out = {};
+      if (!raw) return out;
+      if (typeof Headers !== 'undefined' && raw instanceof Headers) {
+        raw.forEach((v, k) => { out[k] = v; });
+        return out;
+      }
+      if (Array.isArray(raw)) {
+        for (const pair of raw) {
+          if (pair && pair.length >= 2) out[String(pair[0])] = String(pair[1]);
+        }
+        return out;
+      }
+      return { ...raw };
+    }
+
+    function hasHeaderCI(headers, name) {
+      const target = name.toLowerCase();
+      return Object.keys(headers).some(k => k.toLowerCase() === target);
+    }
+
+    function apiFetch(path, options = {}) {
+      const useSdk = !!(window.sidecar && typeof window.sidecar.fetch === 'function');
+      const fetchFn = useSdk ? window.sidecar.fetch : fetch;
+      const opts = { ...options };
+      const method = String(opts.method || 'GET').toUpperCase();
+      const headers = normalizeHeadersObj(opts.headers);
+      const tok = getSidecarToken();
+      if (!hasHeaderCI(headers, 'X-Sidecar-Token')) {
+        if (tok) {
+          headers['X-Sidecar-Token'] = tok;
+        } else if (!useSdk) {
+          headers['X-Sidecar-Token'] = window.__AGY_SIDECAR_TOKEN__ || '';
+        }
+      }
+      if (method === 'POST') {
+        if (!hasHeaderCI(headers, 'Content-Type')) {
+          headers['Content-Type'] = 'application/json';
+        }
+        if (opts.body === undefined) {
+          opts.body = '{}';
+        }
+      }
+      if (Object.keys(headers).length > 0) {
+        opts.headers = headers;
+      }
+      return fetchFn(path, opts);
+    }
 
     function switchMainView(view) {
       currentMainView = view;
@@ -1677,7 +1885,7 @@
 
     function setRange(range) {
       currentRange = range;
-      ['today', '7d', '30d', 'custom'].forEach(r => {
+      ['today', 'yesterday', '3d', '7d', '30d', 'custom'].forEach(r => {
         const btn = document.getElementById(`range-${r}`);
         if (btn) {
           const isSelected = r === range;
@@ -1748,9 +1956,7 @@
       const acctPopover = document.getElementById('account-popover');
       const popoverOpen = Boolean(acctPopover && !acctPopover.classList.contains('hidden'));
       if (force || popoverOpen) {
-        fetchAccountQuota(Boolean(force || popoverOpen)).then(() => {
-          if (popoverOpen && !editingAliasAccountId) fetchAccountsList();
-        });
+        fetchAccountsBundle(Boolean(force || popoverOpen));
       }
     }
 
@@ -1762,10 +1968,11 @@
     async function fetchGlobalTokens(force = false) {
       const seq = ++globalFetchSeq;
       const gView = document.getElementById('view-global');
+      const errBanner = document.getElementById('global-error-banner');
+      const errText = document.getElementById('global-error-text');
       if (gView && !globalDataCache) gView.classList.add('is-loading');
 
       try {
-        const fetchFn = (window.sidecar && window.sidecar.fetch) ? window.sidecar.fetch : fetch;
         let query = `range=${encodeURIComponent(currentRange)}`;
         if (currentRange === 'custom') {
           ensureCustomRangeDefaults();
@@ -1774,14 +1981,22 @@
         if (force) {
           query += '&force=1';
         }
-        const res = await fetchFn(`/api/global-tokens?${query}`);
-        if (!res.ok) throw new Error('API ' + res.status);
+        const res = await apiFetch(`/api/global-tokens?${query}`);
+        if (!res.ok) {
+          const errData = await res.json().catch(() => ({}));
+          throw new Error(errData.error || ('HTTP ' + res.status));
+        }
         const data = await res.json();
         if (seq !== globalFetchSeq || (data.range && data.range !== currentRange)) return;
+        if (errBanner) errBanner.classList.add('hidden');
         globalDataCache = data;
         renderGlobalView(data);
       } catch (err) {
         console.error('Failed to fetch global tokens:', err);
+        if (seq === globalFetchSeq && errBanner && errText) {
+          errText.textContent = `加载全局用量失败：${err && err.message ? err.message : '网络异常'}`;
+          errBanner.classList.remove('hidden');
+        }
       } finally {
         if (seq === globalFetchSeq && gView) {
           gView.classList.remove('is-loading');
@@ -1988,7 +2203,7 @@
             <div class="flex flex-col gap-1">
               <div class="flex items-center justify-between text-xs font-mono">
                 <span class="text-[var(--foreground)] font-medium truncate">${escapeHtml(m.model)}</span>
-                <span class="text-[var(--foreground)] font-bold ml-2">${m.compactTotal}</span>
+                <span class="text-[var(--foreground)] font-bold ml-2">${escapeHtml(m.compactTotal || m.total || '0')}</span>
               </div>
               <div class="w-full h-1.5 rounded-full bg-[var(--card-subtle)] border border-[var(--border)] overflow-hidden">
                 <div class="h-full rounded-full transition-all duration-300 bg-[var(--foreground)] opacity-75" style="width: ${pct.toFixed(1)}%;"></div>
@@ -2105,8 +2320,8 @@
                 <span class="font-medium text-[var(--foreground)] truncate">${escapeHtml(m.model)}</span>
               </div>
               <div class="flex items-center gap-1.5 flex-shrink-0">
-                <span class="text-[11px] text-[var(--muted-foreground)]">${m.percent}</span>
-                <span class="text-[var(--foreground)] font-semibold">${m.cost}</span>
+                <span class="text-[11px] text-[var(--muted-foreground)]">${escapeHtml(m.percent || '0%')}</span>
+                <span class="text-[var(--foreground)] font-semibold">${escapeHtml(m.cost || '$0.00')}</span>
               </div>
             </div>
           `;
@@ -2161,23 +2376,80 @@
         donutSvg.onmouseleave = () => setActiveSlice(null);
       }
 
-      // Models Detail Table
+      // Models Detail Table (with Cache column & sorting)
       document.getElementById('model-count-label').textContent = `${data.modelCount} 个模型`;
-      const tbody = document.getElementById('model-table-body');
-      if (models.length === 0) {
-        tbody.innerHTML = '<tr><td colspan="6" class="py-2 text-[var(--muted-foreground)]">无模型数据</td></tr>';
-      } else {
-        tbody.innerHTML = models.map(m => `
-          <tr class="hover:bg-[var(--card-hover)] transition">
-            <td class="py-1.5 pr-5 font-medium text-[var(--foreground)] whitespace-nowrap text-left">${escapeHtml(m.model)}</td>
-            <td class="py-1.5 px-3 text-[var(--foreground)] whitespace-nowrap text-right">${m.cost}</td>
-            <td class="py-1.5 px-3 text-[var(--foreground)] whitespace-nowrap text-right">${m.total}</td>
-            <td class="py-1.5 px-3 text-[var(--muted-foreground)] whitespace-nowrap text-right">${m.input}</td>
-            <td class="py-1.5 px-3 text-[var(--muted-foreground)] whitespace-nowrap text-right">${m.output}</td>
-            <td class="py-1.5 pl-3 pr-1 text-[var(--muted-foreground)] whitespace-nowrap text-right">${m.requests}</td>
-          </tr>
-        `).join('');
+      renderSidecarModelTableRows(models);
+    }
+
+    function parseFormattedNum(val) {
+      return Number(String(val || '0').replace(/,/g, '')) || 0;
+    }
+
+    function getSidecarModelSortValue(m, col) {
+      if (col === 'model') return String(m.model || '');
+      if (col === 'cost') return Number(m.rawCost) || 0;
+      if (col === 'total') return Number(m.rawTotal) || 0;
+      if (col === 'input') return parseFormattedNum(m.input);
+      if (col === 'cache') return parseFormattedNum(m.cache);
+      if (col === 'output') return parseFormattedNum(m.output);
+      if (col === 'requests') return Number(m.requests) || 0;
+      return 0;
+    }
+
+    function updateSidecarModelSortHeaders() {
+      const table = document.getElementById('sidecar-model-table');
+      if (!table || !table.tHead) return;
+      for (const th of table.tHead.querySelectorAll('th[data-sort-col]')) {
+        const col = th.getAttribute('data-sort-col');
+        const arrow = th.querySelector('.sort-arrow');
+        if (col === sidecarModelSort.col) {
+          th.setAttribute('aria-sort', sidecarModelSort.dir === 'asc' ? 'ascending' : 'descending');
+          if (arrow) arrow.textContent = sidecarModelSort.dir === 'asc' ? '↑' : '↓';
+        } else {
+          th.removeAttribute('aria-sort');
+          if (arrow) arrow.textContent = '↕';
+        }
       }
+    }
+
+    function sortSidecarModelTable(col) {
+      if (sidecarModelSort.col === col) {
+        sidecarModelSort.dir = sidecarModelSort.dir === 'asc' ? 'desc' : 'asc';
+      } else {
+        sidecarModelSort.col = col;
+        sidecarModelSort.dir = col === 'model' ? 'asc' : 'desc';
+      }
+      renderSidecarModelTableRows((globalDataCache && globalDataCache.models) || []);
+    }
+
+    function renderSidecarModelTableRows(models) {
+      const tbody = document.getElementById('model-table-body');
+      if (!tbody) return;
+      updateSidecarModelSortHeaders();
+      if (!models || models.length === 0) {
+        tbody.innerHTML = '<tr><td colspan="7" class="py-2 text-[var(--muted-foreground)]">无模型数据</td></tr>';
+        return;
+      }
+      const factor = sidecarModelSort.dir === 'asc' ? 1 : -1;
+      const sorted = [...models].sort((a, b) => {
+        const va = getSidecarModelSortValue(a, sidecarModelSort.col);
+        const vb = getSidecarModelSortValue(b, sidecarModelSort.col);
+        if (sidecarModelSort.col === 'model') {
+          return factor * String(va).localeCompare(String(vb), undefined, { numeric: true, sensitivity: 'base' });
+        }
+        return factor * (Number(va) - Number(vb));
+      });
+      tbody.innerHTML = sorted.map(m => `
+        <tr class="hover:bg-[var(--card-hover)] transition">
+          <td class="py-1.5 pr-5 font-medium text-[var(--foreground)] whitespace-nowrap text-left">${escapeHtml(m.model || '--')}</td>
+          <td class="py-1.5 px-3 text-[var(--foreground)] whitespace-nowrap text-right">${escapeHtml(m.cost || '$0.00')}</td>
+          <td class="py-1.5 px-3 text-[var(--foreground)] whitespace-nowrap text-right">${escapeHtml(m.compactTotal || m.total || '0')}</td>
+          <td class="py-1.5 px-3 text-[var(--muted-foreground)] whitespace-nowrap text-right">${escapeHtml(m.input || '0')}</td>
+          <td class="py-1.5 px-3 text-[var(--muted-foreground)] whitespace-nowrap text-right">${escapeHtml(m.cache || '0')}</td>
+          <td class="py-1.5 px-3 text-[var(--muted-foreground)] whitespace-nowrap text-right">${escapeHtml(m.output || '0')}</td>
+          <td class="py-1.5 pl-3 pr-1 text-[var(--muted-foreground)] whitespace-nowrap text-right">${escapeHtml(String(m.requests ?? 0))}</td>
+        </tr>
+      `).join('');
     }
 
     // ==========================================
@@ -2190,6 +2462,8 @@
 
     async function fetchSessionContext() {
       const seq = ++sessionFetchSeq;
+      const errBanner = document.getElementById('session-error-banner');
+      const errText = document.getElementById('session-error-text');
 
       try {
         let convId = '';
@@ -2200,11 +2474,20 @@
           convId = params.get('conversationId') || '';
         }
 
-        const fetchFn = (window.sidecar && window.sidecar.fetch) ? window.sidecar.fetch : fetch;
-        const res = await fetchFn(`/api/context?conversationId=${encodeURIComponent(convId)}`);
-        if (!res.ok) throw new Error('API ' + res.status);
+        const res = await apiFetch(`/api/context?conversationId=${encodeURIComponent(convId)}`);
+        if (!res.ok) {
+          const errData = await res.json().catch(() => ({}));
+          const err = new Error(
+            res.status === 404
+              ? (errData.error || '暂未检测到当前会话记录，开始对话或切换会话后点击重试')
+              : (errData.error || ('HTTP ' + res.status))
+          );
+          err.status = res.status;
+          throw err;
+        }
         const data = await res.json();
         if (seq !== sessionFetchSeq) return;
+        if (errBanner) errBanner.classList.add('hidden');
         sessionDataCache = data;
         renderSessionView(data);
 
@@ -2223,6 +2506,12 @@
         }
       } catch (err) {
         console.error('Failed to fetch session context:', err);
+        if (seq === sessionFetchSeq && errBanner && errText) {
+          errText.textContent = err && err.status === 404
+            ? '暂未检测到当前会话上下文（请先在编辑器中打开或发起一次对话）'
+            : `获取会话上下文失败：${err && err.message ? err.message : '网络异常'}`;
+          errBanner.classList.remove('hidden');
+        }
       } finally {
         if (seq === sessionFetchSeq) {
           const sView = document.getElementById('view-session');
@@ -2356,13 +2645,13 @@
       const ov = data.overview || {};
       const meta = data.meta || {};
 
-      const effectiveLimit = ov.modelLimit || meta.modelLimit || ov.effectiveLimit || 256000;
+      const effectiveLimit = ov.effectiveLimit || ov.modelLimit || meta.modelLimit || 256000;
 
       const currentTokens = ov.currentTotalContext || 0;
       document.getElementById('session-current-tokens').textContent = currentTokens.toLocaleString();
       document.getElementById('session-max-tokens').textContent = effectiveLimit.toLocaleString();
 
-      const pctVal = Math.min(100, Math.max(0, (currentTokens / effectiveLimit) * 100));
+      const pctVal = Math.min(100, Math.max(0, (currentTokens / Math.max(1, effectiveLimit)) * 100));
       const displayPct = `${Math.round(pctVal)}%`;
       const sliceColor = 'var(--meter-high)';
 
@@ -2385,11 +2674,11 @@
         pctEl.style.color = sliceColor;
       }
 
-      document.getElementById('session-cache-ratio').textContent = `${ov.cacheHitRatio}%`;
-      document.getElementById('session-cache-tokens').textContent = `${ov.cacheTokens.toLocaleString()} tokens`;
-      document.getElementById('session-uncached').textContent = ov.uncachedTokens.toLocaleString();
-      document.getElementById('session-output').textContent = ov.totalOutputTokens.toLocaleString();
-      document.getElementById('session-turns').textContent = `${ov.totalModelTurns} 轮模型交互`;
+      document.getElementById('session-cache-ratio').textContent = `${ov.cacheHitRatio ?? 0}%`;
+      document.getElementById('session-cache-tokens').textContent = `${(ov.cacheTokens || 0).toLocaleString()} tokens`;
+      document.getElementById('session-uncached').textContent = (ov.uncachedTokens || 0).toLocaleString();
+      document.getElementById('session-output').textContent = (ov.totalOutputTokens || 0).toLocaleString();
+      document.getElementById('session-turns').textContent = `${ov.totalModelTurns ?? 0} 轮模型交互`;
       
       const remainingTokens = Math.max(0, effectiveLimit - currentTokens);
       document.getElementById('session-remaining').textContent = remainingTokens.toLocaleString();
@@ -2672,13 +2961,15 @@
       const firstPt = points[0];
       const lastPt = points[points.length - 1];
       const peakPt = points.reduce((max, p) => p.total_context > max.total_context ? p : max, points[0]);
-      const avgGrowth = Math.round((lastPt.total_context - firstPt.total_context) / Math.max(1, points.length - 1));
+      const avgGrowth = points.length > 1
+        ? Math.round((lastPt.total_context - firstPt.total_context) / (points.length - 1))
+        : null;
 
       // Update KPI summary cards
-      setTxt('tl-stat-init', firstPt.total_context.toLocaleString());
-      setTxt('tl-stat-curr', lastPt.total_context.toLocaleString());
-      setTxt('tl-stat-curr-sub', `第 ${lastPt.turn} 轮`);
-      setTxt('tl-stat-rate', `${avgGrowth >= 0 ? '+' : ''}${avgGrowth.toLocaleString()}`);
+      setTxt('tl-stat-init', (firstPt.total_context || 0).toLocaleString());
+      setTxt('tl-stat-curr', (lastPt.total_context || 0).toLocaleString());
+      setTxt('tl-stat-curr-sub', `第 ${lastPt.turn || 1} 轮`);
+      setTxt('tl-stat-rate', avgGrowth === null ? '--' : `${avgGrowth >= 0 ? '+' : ''}${avgGrowth.toLocaleString()}`);
 
       let avgCacheRatio = (overview && typeof overview.avgCacheHitRatio === 'number') ? overview.avgCacheHitRatio : null;
       if (avgCacheRatio === null) {
@@ -2700,16 +2991,16 @@
           const toneColor = ratio >= 70 ? 'var(--accent-green)' : (ratio >= 40 ? 'var(--accent-amber)' : 'var(--status-crit)');
           rows.push(`
             <tr class="hover:bg-[var(--card-hover)] transition-colors">
-              <td class="px-2.5 py-1.5 text-[var(--foreground)] font-semibold">T${turnNum}</td>
-              <td class="px-2.5 py-1.5 text-right text-[var(--foreground)]">${totalCtx.toLocaleString()}</td>
-              <td class="px-2.5 py-1.5 text-right text-[var(--muted-foreground)]">${cacheTok.toLocaleString()}</td>
-              <td class="px-2.5 py-1.5 text-right text-[var(--muted-foreground)]">${inputTok.toLocaleString()}</td>
+              <td class="px-2.5 py-1.5 text-[var(--foreground)] font-semibold">T${escapeHtml(String(turnNum))}</td>
+              <td class="px-2.5 py-1.5 text-right text-[var(--foreground)]">${escapeHtml(totalCtx.toLocaleString())}</td>
+              <td class="px-2.5 py-1.5 text-right text-[var(--muted-foreground)]">${escapeHtml(cacheTok.toLocaleString())}</td>
+              <td class="px-2.5 py-1.5 text-right text-[var(--muted-foreground)]">${escapeHtml(inputTok.toLocaleString())}</td>
               <td class="px-2.5 py-1.5 text-right">
                 <span class="inline-flex items-center justify-end gap-1.5">
                   <span class="w-8 h-1 rounded-full bg-[var(--onyx-well)] overflow-hidden inline-block">
                     <span class="block h-full" style="width: ${ratio.toFixed(1)}%; background-color: ${toneColor};"></span>
                   </span>
-                  <span class="font-semibold" style="color: ${toneColor};">${ratio.toFixed(1)}%</span>
+                  <span class="font-semibold" style="color: ${toneColor};">${escapeHtml(ratio.toFixed(1))}%</span>
                 </span>
               </td>
             </tr>
@@ -2769,14 +3060,14 @@
 
       const xTicks = xIndices.map(idx => {
         const p = points[idx];
-        const x = padLeft + (idx / Math.max(1, totalPoints - 1)) * plotW;
-        return { idx, p, x, label: `T${p.turn}` };
+        const x = totalPoints === 1 ? padLeft + plotW / 2 : padLeft + (idx / (totalPoints - 1)) * plotW;
+        return { idx, p, x, label: `T${p.turn || (idx + 1)}` };
       });
 
       // Calculate coords for all points
       const coords = points.map((p, i) => {
-        const x = padLeft + (i / Math.max(1, totalPoints - 1)) * plotW;
-        const y = yMax - (p.total_context / niceMax) * plotH;
+        const x = totalPoints === 1 ? padLeft + plotW / 2 : padLeft + (i / (totalPoints - 1)) * plotW;
+        const y = yMax - ((p.total_context || 0) / niceMax) * plotH;
         const cacheRatio = getTurnCacheRatio(p);
         const cacheY = yMax - (Math.max(0, Math.min(100, cacheRatio)) / 100) * plotH;
         return { x, y, cacheY, cacheRatio, p, i };
@@ -2785,9 +3076,22 @@
       const coordByTurn = new Map();
       coords.forEach(c => coordByTurn.set(c.p.turn, c));
 
-      const lineD = 'M ' + coords.map(c => `${c.x.toFixed(1)},${c.y.toFixed(1)}`).join(' L ');
-      const cacheLineD = 'M ' + coords.map(c => `${c.x.toFixed(1)},${c.cacheY.toFixed(1)}`).join(' L ');
-      const areaD = lineD + ` L ${coords[coords.length - 1].x.toFixed(1)},${yMax.toFixed(1)} L ${coords[0].x.toFixed(1)},${yMax.toFixed(1)} Z`;
+      let lineD;
+      let cacheLineD;
+      let areaD;
+      if (coords.length === 1) {
+        const c0 = coords[0];
+        const spanHalf = Math.min(28, plotW * 0.25);
+        const x0 = Math.max(padLeft, c0.x - spanHalf);
+        const x1 = Math.min(xMax, c0.x + spanHalf);
+        lineD = `M ${x0.toFixed(1)},${c0.y.toFixed(1)} L ${x1.toFixed(1)},${c0.y.toFixed(1)}`;
+        cacheLineD = `M ${x0.toFixed(1)},${c0.cacheY.toFixed(1)} L ${x1.toFixed(1)},${c0.cacheY.toFixed(1)}`;
+        areaD = `M ${x0.toFixed(1)},${c0.y.toFixed(1)} L ${x1.toFixed(1)},${c0.y.toFixed(1)} L ${x1.toFixed(1)},${yMax.toFixed(1)} L ${x0.toFixed(1)},${yMax.toFixed(1)} Z`;
+      } else {
+        lineD = 'M ' + coords.map(c => `${c.x.toFixed(1)},${c.y.toFixed(1)}`).join(' L ');
+        cacheLineD = 'M ' + coords.map(c => `${c.x.toFixed(1)},${c.cacheY.toFixed(1)}`).join(' L ');
+        areaD = lineD + ` L ${coords[coords.length - 1].x.toFixed(1)},${yMax.toFixed(1)} L ${coords[0].x.toFixed(1)},${yMax.toFixed(1)} Z`;
+      }
 
       const peakCoord = coords.find(c => c.p === peakPt) || coords[0];
       const lastCoord = coords[coords.length - 1];
@@ -3317,7 +3621,14 @@
     // ==========================================
     const KERNEL_MODES = ['stock', '512k', '900k', 'dynamic'];
     const KERNEL_MODE_LIMITS = { '512k': 512000, '900k': 900000, 'dynamic': 983040 };
-    const KERNEL_MODE_LABELS = { 'stock': '原生 (Stock)', '512k': '512K', '900k': '900K', 'dynamic': '动态上限 (Dynamic)' };
+    const KERNEL_MODE_LABELS = {
+      'stock': '原生 (Stock)',
+      '512k': '512K',
+      '900k': '900K',
+      'dynamic': '动态上限 (Dynamic)',
+      'mixed': '混合状态 (Mixed)',
+      'unknown': '未知 (Unknown)'
+    };
     const KERNEL_DRAFT_SEP = '\u0000';
 
     const kernelState = {
@@ -3326,7 +3637,7 @@
       selectedTargetId: '',
       inspection: null,
       liveLimit: null,
-      restartPending: false,
+      restartPendingByTarget: {},
       busy: false,
       selectedMode: null,
       selectedTemplate: '',
@@ -3339,14 +3650,7 @@
     }
 
     function kernelFetch(path, options) {
-      const useSdk = !!(window.sidecar && window.sidecar.fetch);
-      const fetchFn = useSdk ? window.sidecar.fetch : fetch;
-      let url = path;
-      if (!useSdk) {
-        const pageToken = new URLSearchParams(window.location.search).get('token');
-        if (pageToken) url += (path.indexOf('?') >= 0 ? '&' : '?') + 'token=' + encodeURIComponent(pageToken);
-      }
-      return fetchFn(url, options);
+      return apiFetch(path, options);
     }
 
     function setKernelBusy(busy, label) {
@@ -3366,6 +3670,7 @@
       const insp = s.inspection;
       const ctxOk = !!(insp && insp.context && insp.context.supported);
       const blockedByStale = !!(insp && insp.staleBackup && !insp.canAutoRebaseline);
+      const modeValid = KERNEL_MODES.indexOf(s.selectedMode) >= 0;
       const tpl = currentKernelTemplate();
       const editable = !!(tpl && tpl.editable);
       const bytes = kernelEditorBytes();
@@ -3375,7 +3680,7 @@
       dis('kernel-mode-512k', s.busy || blockedByStale || !ctxOk);
       dis('kernel-mode-900k', s.busy || blockedByStale || !ctxOk);
       dis('kernel-mode-dynamic', s.busy || blockedByStale || !ctxOk);
-      dis('kernel-apply-context-btn', s.busy || blockedByStale || !ctxOk);
+      dis('kernel-apply-context-btn', s.busy || blockedByStale || !ctxOk || !modeValid);
       dis('kernel-template-select', s.busy || !insp || !insp.templates || insp.templates.length === 0);
       dis('kernel-template-editor', s.busy || !editable);
       dis('kernel-save-template-btn', s.busy || blockedByStale || !editable || overCapacity);
@@ -3546,7 +3851,12 @@
       setTxt('kernel-arch', insp ? `${insp.format || '--'} / ${insp.arch || '--'}${kind}` : '--');
       const supported = !!(ctx && ctx.supported);
       setTxt('kernel-context-supported', insp ? (supported ? '支持' : '不支持') : '--');
-      setTxt('kernel-context-mode', ctx && ctx.mode ? ctx.mode : '--');
+      const modeDisplay = ctx && ctx.mode
+        ? (ctx.mode === 'mixed'
+          ? 'mixed (门禁模式不一致)'
+          : (ctx.mode === 'unknown' ? 'unknown (未识别)' : ctx.mode))
+        : '--';
+      setTxt('kernel-context-mode', modeDisplay);
       setTxt('kernel-context-reason', (ctx && ctx.reason) || '--');
       showRow('kernel-context-reason-row', !!(ctx && ctx.reason));
 
@@ -3600,12 +3910,13 @@
       if (kernelState.busy || KERNEL_MODES.indexOf(mode) < 0) return;
       kernelState.selectedMode = mode;
       renderKernelModeButtons();
+      updateKernelActionAvailability();
     }
 
     function renderKernelModeButtons() {
       const ctx = kernelState.inspection && kernelState.inspection.context;
-      if (kernelState.selectedMode === null || KERNEL_MODES.indexOf(kernelState.selectedMode) < 0) {
-        kernelState.selectedMode = (ctx && KERNEL_MODES.indexOf(ctx.mode) >= 0) ? ctx.mode : 'stock';
+      if (kernelState.selectedMode === null) {
+        kernelState.selectedMode = (ctx && KERNEL_MODES.indexOf(ctx.mode) >= 0) ? ctx.mode : '';
       }
       KERNEL_MODES.forEach(m => {
         const btn = document.getElementById('kernel-mode-' + m);
@@ -3616,6 +3927,10 @@
     async function applyKernelContext() {
       const s = kernelState;
       if (s.busy || !s.inspection || !s.inspection.context || !s.inspection.context.supported) return;
+      if (KERNEL_MODES.indexOf(s.selectedMode) < 0) {
+        showKernelError('当前门禁处于混合或未知状态，请先选择一个明确的目标模式。');
+        return;
+      }
       await kernelApply({ contextMode: s.selectedMode });
     }
 
@@ -3644,7 +3959,9 @@
         if (!res.ok) throw new Error(data.error || data.message || ('HTTP ' + res.status));
         if (onSuccess) onSuccess();
         s.inspection = data;
-        if (data.restartRequired) s.restartPending = true;
+        if (data.restartRequired && s.selectedTargetId) {
+          s.restartPendingByTarget[s.selectedTargetId] = true;
+        }
         s.selectedMode = null;
         renderKernelInspection();
         showKernelMessage(data.message || '修改已写入磁盘。');
@@ -3820,7 +4137,7 @@
       if (s.busy || !s.inspection) return;
       requestKernelConfirm('确定要将整个可执行文件恢复为原始备份吗？上下文解锁与提示词修改都会被撤销。', () =>
         kernelApply({ restoreAll: true }, () => {
-          s.restartPending = true;
+          if (s.selectedTargetId) s.restartPendingByTarget[s.selectedTargetId] = true;
           Object.keys(s.drafts).forEach(k => {
             if (k.indexOf(s.selectedTargetId + KERNEL_DRAFT_SEP) === 0) delete s.drafts[k];
           });
@@ -3865,7 +4182,8 @@
       }
       const mode = s.inspection.context && s.inspection.context.mode;
       const nominal = KERNEL_MODE_LIMITS[mode] || null;
-      if (s.restartPending) {
+      const isPending = Boolean(s.selectedTargetId && s.restartPendingByTarget[s.selectedTargetId]);
+      if (isPending) {
         const diskTxt = (KERNEL_MODE_LABELS[mode] || mode || '--') + (nominal != null ? ` (~${nominal.toLocaleString()} tokens)` : '');
         const liveTxt = s.liveLimit != null ? s.liveLimit.toLocaleString() + ' tokens' : '未知';
         detail.textContent = `磁盘配置: ${diskTxt} · 当前会话遥测: ${liveTxt}。请手动重启 Antigravity 加载新配置；会话上限不能确认所选内核或提示词已经重新载入。`;
@@ -3904,6 +4222,7 @@
 
     function openUpdateModal() {
       const pop = document.getElementById('update-modal');
+      const vBtn = document.getElementById('version-btn');
       if (!pop) return;
       if (updateCloseTimer) {
         clearTimeout(updateCloseTimer);
@@ -3912,6 +4231,7 @@
       closeAccountPopover(true);
       closeCustomCalendarPopover();
       pop.classList.remove('hidden', 'pointer-events-none');
+      if (vBtn) vBtn.setAttribute('aria-expanded', 'true');
       positionUpdatePopover();
       requestAnimationFrame(() => {
         positionUpdatePopover();
@@ -3923,6 +4243,8 @@
     function closeUpdateModal() {
       if (isUpdating) return; // Prevent closing while applying update
       const pop = document.getElementById('update-modal');
+      const vBtn = document.getElementById('version-btn');
+      if (vBtn) vBtn.setAttribute('aria-expanded', 'false');
       if (!pop || pop.classList.contains('hidden')) return;
       if (updateCloseTimer) clearTimeout(updateCloseTimer);
       pop.classList.add('pointer-events-none', 'opacity-0', '-translate-y-1');
@@ -3959,8 +4281,7 @@
       }
 
       try {
-        const fetchFn = (window.sidecar && window.sidecar.fetch) ? window.sidecar.fetch : fetch;
-        const res = await fetchFn(isUserTriggered ? '/api/update/check?force=1' : '/api/update/check');
+        const res = await apiFetch(isUserTriggered ? '/api/update/check?force=1' : '/api/update/check');
         if (!res.ok) throw new Error('API ' + res.status);
         const data = await res.json();
         cachedUpdateInfo = data;
@@ -4034,8 +4355,6 @@
       setProg(15, '正在连接并下载最新安装包...');
 
       try {
-        const fetchFn = (window.sidecar && window.sidecar.fetch) ? window.sidecar.fetch : fetch;
-        
         let simP = 15;
         const simInterval = setInterval(() => {
           if (simP < 80) {
@@ -4044,7 +4363,7 @@
           }
         }, 300);
 
-        const res = await fetchFn('/api/update/apply', { method: 'POST' });
+        const res = await apiFetch('/api/update/apply', { method: 'POST', body: '{}' });
         clearInterval(simInterval);
 
         if (!res.ok) {
@@ -4054,31 +4373,47 @@
 
         setProg(90, '文件写入完毕，正在热重载后台服务...');
 
-        // Heartbeat probe for restarted sidecar daemon
+        // Heartbeat probe for restarted sidecar daemon via /api/health with real 1000ms AbortController timeout
         let attempts = 0;
-        const maxAttempts = 25; // ~12 seconds timeout
+        const maxAttempts = 25; // ~12.5 seconds timeout
         const probeInterval = setInterval(async () => {
           attempts++;
+          const controller = typeof AbortController === 'function' ? new AbortController() : null;
+          const abortTimer = controller ? setTimeout(() => controller.abort(), 1000) : null;
+          let healthOk = false;
           try {
-            const probeRes = await fetchFn('/api/context?_=' + Date.now(), { timeout: 1000 });
+            const opts = controller ? { signal: controller.signal } : {};
+            const probeRes = await apiFetch('/api/health?_=' + Date.now(), opts);
             if (probeRes.ok) {
-              clearInterval(probeInterval);
-              setProg(100, '升级成功！服务已恢复');
-              setTimeout(() => {
-                isUpdating = false;
-                closeUpdateModal();
-                refreshCurrentView();
-                fetchUpdateStatus(false);
-              }, 1200);
+              const health = await probeRes.json().catch(() => ({}));
+              if (health && health.ok !== false) healthOk = true;
             }
           } catch (e) {
-            if (attempts >= maxAttempts) {
-              clearInterval(probeInterval);
-              setProg(100, '更新已就绪，请重新打开面板');
-              if (btn) btn.disabled = false;
-              if (txt) txt.textContent = '完成';
+            // Transient connection loss or timeout during restart
+          } finally {
+            if (abortTimer) clearTimeout(abortTimer);
+          }
+
+          if (healthOk) {
+            clearInterval(probeInterval);
+            setProg(100, '升级成功！服务已恢复');
+            setTimeout(() => {
               isUpdating = false;
-            }
+              if (btn) btn.disabled = false;
+              closeUpdateModal();
+              refreshCurrentView(true);
+              fetchUpdateStatus(true);
+            }, 1200);
+            return;
+          }
+
+          if (attempts >= maxAttempts) {
+            clearInterval(probeInterval);
+            cachedUpdateInfo = null;
+            setProg(0, '服务重载超时或未就绪，请点击重试或重新打开面板');
+            if (btn) btn.disabled = false;
+            if (txt) txt.textContent = '重试检查';
+            isUpdating = false;
           }
         }, 500);
 
@@ -4262,6 +4597,7 @@
       closeUpdateModal();
       closeCustomCalendarPopover();
       const pop = document.getElementById('account-popover');
+      const pill = document.getElementById('header-account-pill');
       if (!pop) return;
 
       const wasHidden = pop.classList.contains('hidden') || pop.classList.contains('pointer-events-none');
@@ -4270,6 +4606,7 @@
       renderSavedAccountsSection();
 
       pop.classList.remove('hidden', 'pointer-events-none');
+      if (pill) pill.setAttribute('aria-expanded', 'true');
       positionAccountPopover();
       requestAnimationFrame(() => {
         pop.classList.remove('opacity-0', '-translate-y-1');
@@ -4278,20 +4615,25 @@
       if (wasHidden) {
         const ageMs = Date.now() - lastQuotaFetchAt;
         const shouldForce = !cachedQuotaData || !cachedQuotaData.available || ageMs > 5000;
-        fetchAccountQuota(shouldForce).then(() => fetchAccountsList());
+        fetchAccountsBundle(shouldForce);
       }
     }
 
     function closeAccountPopover(force = false) {
       cancelCloseAccountPopover();
       const pop = document.getElementById('account-popover');
-      if (!pop || pop.classList.contains('hidden')) return;
+      const pill = document.getElementById('header-account-pill');
+      if (!pop || pop.classList.contains('hidden')) {
+        if (pill) pill.setAttribute('aria-expanded', 'false');
+        return;
+      }
       if (!force && (editingAliasAccountId || confirmDeleteAccountId || isSwitchingAccount)) return;
 
       editingAliasAccountId = null;
       confirmDeleteAccountId = null;
       hideMetricTooltip();
       hideAccountHoverCard();
+      if (pill) pill.setAttribute('aria-expanded', 'false');
       pop.classList.add('pointer-events-none', 'opacity-0', '-translate-y-1');
       hidePopoverAnimTimer = setTimeout(() => {
         pop.classList.add('hidden');
@@ -4327,13 +4669,18 @@
       if (icon) icon.classList.add('animate-spin');
       if (btn) btn.disabled = true;
       try {
-        await fetchAccountQuota(true);
-        await fetchAccountsList();
+        await fetchAccountsBundle(true);
       } finally {
         isRefreshingAccountPanel = false;
         if (btn) btn.disabled = false;
         if (icon) setTimeout(() => icon.classList.remove('animate-spin'), 250);
       }
+    }
+
+    function getWinEffectivePercent(win) {
+      if (!win || typeof win.remainingPercent !== 'number') return null;
+      if (win.isEstimatedReset) return win.cappedByWeekly ? 0 : 100;
+      return typeof win.effectivePercent === 'number' ? win.effectivePercent : win.remainingPercent;
     }
 
     function renderHeaderAccountPill() {
@@ -4363,15 +4710,11 @@
       const matched = (cachedAccountsList?.accounts || []).find(
         a => String(a.email || '').toLowerCase() === email.toLowerCase()
       );
-      const displayLabel = (matched && matched.alias) ? matched.alias : email.split('@')[0];
+      const displayLabel = (matched && matched.alias) ? matched.alias : (String(email).split('@')[0] || email);
       const groups = Array.isArray(cachedQuotaData?.quotaGroups) ? cachedQuotaData.quotaGroups : [];
       const geminiGroup = groups.find(g => g.key === 'gemini') || null;
-      const gemFive = typeof geminiGroup?.fiveHour?.remainingPercent === 'number'
-        ? geminiGroup.fiveHour.remainingPercent
-        : null;
-      const gemWeek = typeof geminiGroup?.weekly?.remainingPercent === 'number'
-        ? geminiGroup.weekly.remainingPercent
-        : null;
+      const gemFive = getWinEffectivePercent(geminiGroup?.fiveHour);
+      const gemWeek = getWinEffectivePercent(geminiGroup?.weekly);
       const gemVals = [gemFive, gemWeek].filter(v => v !== null);
       let gemFallbackPct = null;
       if (gemVals.length === 0 && Array.isArray(cachedQuotaData?.models)) {
@@ -4425,9 +4768,11 @@
           </div>
         `;
       }
-      const pct = winObj.remainingPercent;
+      const pct = getWinEffectivePercent(winObj);
       const color = getQuotaColorVar(pct);
-      const resetText = pct < 100 ? formatResetShort(winObj.resetTime) : '';
+      const resetText = (winObj.isEstimatedReset && !winObj.cappedByWeekly)
+        ? '已重置'
+        : (winObj.cappedByWeekly ? '周受限' : (pct < 100 && winObj.resetTime ? formatResetShort(winObj.resetTime) : ''));
       const clamped = Math.max(0, Math.min(100, pct));
       return `
         <div class="flex items-center gap-2.5">
@@ -4438,7 +4783,7 @@
           <div class="flex-1 min-w-0 h-1.5 rounded-full bg-[var(--onyx-well)] overflow-hidden">
             <div class="h-full rounded-full transition-all duration-300" style="width:${clamped}%; background-color:${color};"></div>
           </div>
-          <span class="w-[36px] shrink-0 text-right text-[11px] font-mono font-semibold text-[var(--foreground)]">${pct}%</span>
+          <span class="w-[36px] shrink-0 text-right text-[11px] font-mono font-semibold text-[var(--foreground)]">${escapeHtml(String(pct))}%</span>
         </div>
       `;
     }
@@ -4521,7 +4866,7 @@
             <div class="h-full rounded-full" style="width:${clamped}%; background-color:${color};"></div>
           </div>
           <span class="w-[44px] shrink-0 text-right text-[11px] font-mono text-[var(--muted-foreground)] truncate">${escapeHtml(statusText)}</span>
-          <span class="w-[34px] shrink-0 text-right text-[11px] font-mono font-semibold text-[var(--foreground)]">${pct}%</span>
+          <span class="w-[34px] shrink-0 text-right text-[11px] font-mono font-semibold text-[var(--foreground)]">${escapeHtml(String(pct))}%</span>
         </div>
       `;
     }
@@ -4578,7 +4923,7 @@
             <div class="flex-1 min-w-0 h-1.5 rounded-full bg-[var(--onyx-well)] overflow-hidden">
               <div class="h-full rounded-full" style="width:${clampedMin}%; background-color:${getQuotaColorVar(eff.minRemainingPercent)};"></div>
             </div>
-            <span class="w-[34px] shrink-0 text-right text-[11px] font-mono font-semibold text-[var(--foreground)]">${eff.minRemainingPercent}%</span>
+            <span class="w-[34px] shrink-0 text-right text-[11px] font-mono font-semibold text-[var(--foreground)]">${escapeHtml(String(eff.minRemainingPercent))}%</span>
           </div>
         `;
       }
@@ -4602,24 +4947,63 @@
       }
 
       card.classList.remove('hidden');
+      card.style.maxHeight = '';
+      card.style.overflowY = '';
       const pop = document.getElementById('account-popover');
-      const popRect = pop ? pop.getBoundingClientRect() : null;
+      const popRect = pop && !pop.classList.contains('hidden') ? pop.getBoundingClientRect() : null;
       const rowRect = rowEl.getBoundingClientRect();
       const pad = 8;
       const cardW = card.offsetWidth || 320;
       const cardH = card.offsetHeight || 160;
 
-      let left = popRect
-        ? popRect.left + (popRect.width - cardW) / 2
-        : rowRect.left + (rowRect.width - cardW) / 2;
-      left = Math.max(pad, Math.min(window.innerWidth - cardW - pad, left));
+      const leftSpace = popRect ? popRect.left - pad - 8 : 0;
+      const rightSpace = popRect ? window.innerWidth - popRect.right - pad - 8 : 0;
+      const belowPopSpace = popRect ? window.innerHeight - popRect.bottom - pad - 8 : 0;
+      const abovePopSpace = popRect ? popRect.top - pad - 8 : 0;
 
-      let top = rowRect.top - cardH - 6;
-      if (top < pad) {
-        top = rowRect.bottom + 6;
-      }
-      if (top + cardH > window.innerHeight - pad) {
-        top = Math.max(pad, window.innerHeight - cardH - pad);
+      let left;
+      let top;
+      if (popRect && leftSpace >= cardW) {
+        left = popRect.left - cardW - 8;
+        top = Math.max(pad, Math.min(window.innerHeight - cardH - pad, rowRect.top));
+      } else if (popRect && rightSpace >= cardW) {
+        left = popRect.right + 8;
+        top = Math.max(pad, Math.min(window.innerHeight - cardH - pad, rowRect.top));
+      } else if (popRect && belowPopSpace >= Math.min(cardH, 120)) {
+        left = Math.max(pad, Math.min(window.innerWidth - cardW - pad, popRect.left + (popRect.width - cardW) / 2));
+        top = popRect.bottom + 8;
+        if (cardH > belowPopSpace) {
+          card.style.maxHeight = `${Math.floor(belowPopSpace)}px`;
+          card.style.overflowY = 'auto';
+        }
+      } else if (popRect && abovePopSpace >= Math.min(cardH, 120)) {
+        const clampedH = Math.min(cardH, abovePopSpace);
+        if (cardH > abovePopSpace) {
+          card.style.maxHeight = `${Math.floor(abovePopSpace)}px`;
+          card.style.overflowY = 'auto';
+        }
+        left = Math.max(pad, Math.min(window.innerWidth - cardW - pad, popRect.left + (popRect.width - cardW) / 2));
+        top = Math.max(pad, popRect.top - clampedH - 8);
+      } else {
+        // Ultra-tight pane where popover occupies the viewport: place outside hovered row without hiding row text
+        left = Math.max(pad, Math.min(window.innerWidth - cardW - pad, popRect ? popRect.left + (popRect.width - cardW) / 2 : rowRect.left));
+        if (rowRect.bottom + 8 + cardH <= window.innerHeight - pad) {
+          top = rowRect.bottom + 8;
+        } else if (rowRect.top - 8 - cardH >= pad) {
+          top = rowRect.top - cardH - 8;
+        } else {
+          const belowRow = Math.max(80, window.innerHeight - rowRect.bottom - pad - 8);
+          const aboveRow = Math.max(80, rowRect.top - pad - 8);
+          if (belowRow >= aboveRow) {
+            top = Math.min(window.innerHeight - pad - 80, rowRect.bottom + 6);
+            card.style.maxHeight = `${Math.floor(Math.max(80, window.innerHeight - top - pad))}px`;
+          } else {
+            const avail = Math.floor(Math.max(80, rowRect.top - pad - 6));
+            card.style.maxHeight = `${avail}px`;
+            top = Math.max(pad, rowRect.top - Math.min(cardH, avail) - 6);
+          }
+          card.style.overflowY = 'auto';
+        }
       }
 
       card.style.left = `${Math.round(left)}px`;
@@ -4741,8 +5125,7 @@
     async function fetchAccountQuota(force = false) {
       const seq = ++quotaFetchSeq;
       try {
-        const fetchFn = (window.sidecar && window.sidecar.fetch) ? window.sidecar.fetch : fetch;
-        const res = await fetchFn(`/api/quota${force ? '?force=1' : ''}`);
+        const res = await apiFetch(`/api/quota${force ? '?force=1' : ''}`);
         const data = await res.json();
         if (seq !== quotaFetchSeq) return data;
         cachedQuotaData = data;
@@ -4762,8 +5145,7 @@
 
     async function fetchAccountsList() {
       try {
-        const fetchFn = (window.sidecar && window.sidecar.fetch) ? window.sidecar.fetch : fetch;
-        const res = await fetchFn('/api/accounts');
+        const res = await apiFetch('/api/accounts');
         if (!res.ok) return null;
         const data = await res.json();
         cachedAccountsList = data;
@@ -4782,6 +5164,36 @@
       }
     }
 
+    async function fetchAccountsBundle(force = false) {
+      const seq = ++quotaFetchSeq;
+      try {
+        const res = await apiFetch(`/api/accounts-bundle${force ? '?force=1' : ''}`);
+        if (res.ok) {
+          const bundle = await res.json();
+          if (seq === quotaFetchSeq && bundle && bundle.quota) {
+            cachedQuotaData = bundle.quota;
+            lastQuotaFetchAt = Date.now();
+          }
+          if (bundle && bundle.accounts) {
+            cachedAccountsList = bundle.accounts;
+            if (bundle.accounts.weeklyTokenSummary) {
+              weeklyTokenSummaryCache = bundle.accounts.weeklyTokenSummary;
+            }
+          }
+          renderHeaderAccountPill();
+          const pop = document.getElementById('account-popover');
+          if (pop && !pop.classList.contains('hidden')) {
+            renderAccountQuotaSection();
+            if (!editingAliasAccountId) renderSavedAccountsSection();
+          }
+          return bundle;
+        }
+      } catch {}
+      await fetchAccountQuota(force);
+      await fetchAccountsList();
+      return { quota: cachedQuotaData, accounts: cachedAccountsList };
+    }
+
     async function switchAccountFromCard(accountId) {
       if (isSwitchingAccount || !accountId) return;
       isSwitchingAccount = true;
@@ -4794,8 +5206,7 @@
       renderSavedAccountsSection();
 
       try {
-        const fetchFn = (window.sidecar && window.sidecar.fetch) ? window.sidecar.fetch : fetch;
-        const res = await fetchFn('/api/accounts/switch', {
+        const res = await apiFetch('/api/accounts/switch', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ accountId })
@@ -4837,8 +5248,7 @@
       isSavingAlias = true;
       showAccountError('');
       try {
-        const fetchFn = (window.sidecar && window.sidecar.fetch) ? window.sidecar.fetch : fetch;
-        const res = await fetchFn('/api/accounts/alias', {
+        const res = await apiFetch('/api/accounts/alias', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ accountId, alias: nextAlias })
@@ -4879,8 +5289,7 @@
       confirmDeleteAccountId = null;
       showAccountError('');
       try {
-        const fetchFn = (window.sidecar && window.sidecar.fetch) ? window.sidecar.fetch : fetch;
-        const res = await fetchFn('/api/accounts/delete', {
+        const res = await apiFetch('/api/accounts/delete', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ accountId })
@@ -4944,7 +5353,6 @@
 
       let fallbackTimer = null;
       try {
-        const fetchFn = (window.sidecar && window.sidecar.fetch) ? window.sidecar.fetch : fetch;
         fallbackTimer = setTimeout(() => {
           if (!isRestartingApp) return;
           isRestartingApp = false;
@@ -4955,7 +5363,7 @@
             errEl.classList.remove('hidden');
           }
         }, 10000);
-        const res = await fetchFn('/api/app/restart', {
+        const res = await apiFetch('/api/app/restart', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: '{}'
@@ -4977,9 +5385,12 @@
     }
 
     // ==========================================
-    // Native Conversation Jump Long-Poll Relay
-    // (Single hanging HTTP long-poll with AbortController; zero busy polling when idle)
+    // Real-time Event Stream (SSE /api/events) with Graceful Long-Poll Fallback
     // ==========================================
+    let sidecarEventSource = null;
+    let sseConnected = false;
+    let sseErrorCount = 0;
+    let sseRetryTimer = null;
     let uiCommandPollAbortController = null;
     let uiCommandPollRetryTimer = null;
     let uiCommandPollSessionId = 0;
@@ -4989,6 +5400,19 @@
       if (!convId) return;
       if (window.sidecar && window.sidecar.ui && typeof window.sidecar.ui.toggleConversation === 'function') {
         window.sidecar.ui.toggleConversation(convId);
+      }
+    }
+
+    function stopSidecarEvents() {
+      sseConnected = false;
+      sseErrorCount = 0;
+      if (sseRetryTimer) {
+        clearTimeout(sseRetryTimer);
+        sseRetryTimer = null;
+      }
+      if (sidecarEventSource) {
+        try { sidecarEventSource.close(); } catch {}
+        sidecarEventSource = null;
       }
     }
 
@@ -5005,8 +5429,96 @@
       }
     }
 
-    async function startUiCommandLongPoll(sessionId = null) {
+    function parseSseData(e) {
+      if (!e || !e.data) return {};
+      try {
+        return JSON.parse(e.data);
+      } catch {
+        return {};
+      }
+    }
+
+    function connectSidecarEvents() {
       if (document.hidden) return;
+      if (typeof EventSource !== 'function') {
+        startUiCommandLongPoll();
+        return;
+      }
+      if (sidecarEventSource) return;
+
+      const tok = getSidecarToken();
+      const sseUrl = '/api/events' + (tok ? '?token=' + encodeURIComponent(tok) : '');
+      let es;
+      try {
+        es = new EventSource(sseUrl);
+      } catch {
+        startUiCommandLongPoll();
+        return;
+      }
+      sidecarEventSource = es;
+
+      const markHealthy = () => {
+        sseConnected = true;
+        sseErrorCount = 0;
+        stopUiCommandLongPoll();
+      };
+
+      es.addEventListener('open', markHealthy);
+      es.addEventListener('ready', markHealthy);
+
+      es.addEventListener('jump-conversation', (e) => {
+        markHealthy();
+        const data = parseSseData(e);
+        if (data && data.conversationId) {
+          jumpSidecarConversation(data.conversationId);
+        }
+      });
+
+      es.addEventListener('tasks-changed', () => {
+        markHealthy();
+        if (currentMainView === 'session') fetchSessionContext();
+        else if (currentMainView === 'global') fetchGlobalTokens(false);
+      });
+
+      es.addEventListener('quota-changed', () => {
+        markHealthy();
+        fetchAccountsBundle(false);
+      });
+
+      es.addEventListener('unlock-changed', () => {
+        markHealthy();
+        if (currentMainView === 'kernel' && !kernelState.busy) {
+          loadKernelTargets();
+        }
+      });
+
+      es.addEventListener('update-changed', () => {
+        markHealthy();
+        fetchUpdateStatus(false);
+      });
+
+      es.addEventListener('error', () => {
+        if (sidecarEventSource !== es) return;
+        sseConnected = false;
+        sseErrorCount += 1;
+        if (es.readyState === 2 || sseErrorCount >= 2) {
+          try { es.close(); } catch {}
+          sidecarEventSource = null;
+          startUiCommandLongPoll();
+          if (!sseRetryTimer && !document.hidden) {
+            sseRetryTimer = setTimeout(() => {
+              sseRetryTimer = null;
+              if (!document.hidden && !sidecarEventSource) {
+                connectSidecarEvents();
+              }
+            }, 30000);
+          }
+        }
+      });
+    }
+
+    async function startUiCommandLongPoll(sessionId = null) {
+      if (document.hidden || sseConnected) return;
       if (sessionId === null) {
         if (uiCommandPollInFlight || uiCommandPollRetryTimer) return;
         sessionId = ++uiCommandPollSessionId;
@@ -5020,22 +5532,21 @@
       let shouldBackoff = false;
 
       try {
-        const fetchFn = (window.sidecar && window.sidecar.fetch) ? window.sidecar.fetch : fetch;
         const fetchOpts = controller ? { signal: controller.signal } : {};
-        const res = await fetchFn('/api/ui-commands/poll?waitMs=22000', fetchOpts);
-        if (sessionId !== uiCommandPollSessionId || document.hidden) return;
+        const res = await apiFetch('/api/ui-commands/poll?waitMs=22000', fetchOpts);
+        if (sessionId !== uiCommandPollSessionId || document.hidden || sseConnected) return;
         if (!res.ok) {
           shouldBackoff = true;
         } else {
           const data = await res.json();
-          if (sessionId !== uiCommandPollSessionId || document.hidden) return;
+          if (sessionId !== uiCommandPollSessionId || document.hidden || sseConnected) return;
           const cmd = data?.command;
           if (cmd && cmd.type === 'jump-conversation' && cmd.conversationId) {
             jumpSidecarConversation(cmd.conversationId);
           }
         }
       } catch (err) {
-        if (sessionId !== uiCommandPollSessionId || document.hidden || controller?.signal?.aborted) {
+        if (sessionId !== uiCommandPollSessionId || document.hidden || sseConnected || controller?.signal?.aborted) {
           return;
         }
         shouldBackoff = true;
@@ -5048,7 +5559,7 @@
         }
       }
 
-      if (sessionId !== uiCommandPollSessionId || document.hidden) return;
+      if (sessionId !== uiCommandPollSessionId || document.hidden || sseConnected) return;
 
       if (shouldBackoff) {
         uiCommandPollRetryTimer = setTimeout(() => {
@@ -5061,11 +5572,13 @@
     }
 
     function initUiCommandPoller() {
+      stopSidecarEvents();
       stopUiCommandLongPoll();
-      startUiCommandLongPoll();
+      connectSidecarEvents();
     }
 
     window.addEventListener('beforeunload', () => {
+      stopSidecarEvents();
       stopUiCommandLongPoll();
     });
 
@@ -5127,6 +5640,8 @@
     }
 
     window.addEventListener('DOMContentLoaded', () => {
+      initSidecarTheme();
+
       document.addEventListener('mouseover', (e) => {
         const btn = e.target.closest('.metric-info-btn, .snap-tip-trigger');
         if (btn) showMetricTooltip(btn, e.clientX);
@@ -5163,15 +5678,7 @@
 
       const headerPill = document.getElementById('header-account-pill');
       const acctPop = document.getElementById('account-popover');
-      if (headerPill && acctPop) {
-        headerPill.addEventListener('mouseenter', () => openAccountPopover());
-        headerPill.addEventListener('mouseleave', () => scheduleCloseAccountPopover(200));
-        acctPop.addEventListener('mouseenter', () => {
-          if (!acctPop.classList.contains('hidden') && !acctPop.classList.contains('opacity-0') && !acctPop.classList.contains('pointer-events-none')) {
-            cancelCloseAccountPopover();
-          }
-        });
-        acctPop.addEventListener('mouseleave', () => scheduleCloseAccountPopover(180));
+      if (acctPop) {
         acctPop.addEventListener('click', (e) => e.stopPropagation());
       }
 
@@ -5337,27 +5844,24 @@
       fetchSessionContext();
       fetchUpdateStatus(false);
       initUiCommandPoller();
-      fetchAccountQuota(false).then(() => fetchAccountsList());
+      fetchAccountsBundle(false);
       setInterval(() => {
         if (document.hidden) return;
         refreshCurrentView();
       }, 15000);
       setInterval(() => {
         if (document.hidden) return;
-        fetchAccountQuota(false);
+        fetchAccountsBundle(false);
         checkAndTriggerQuotaResetSync();
-        const acctPop = document.getElementById('account-popover');
-        if (acctPop && !acctPop.classList.contains('hidden')) {
-          if (!editingAliasAccountId) renderSavedAccountsSection();
-        }
       }, 30000);
       document.addEventListener('visibilitychange', () => {
         if (document.hidden) {
+          stopSidecarEvents();
           stopUiCommandLongPoll();
         } else {
-          startUiCommandLongPoll();
+          initUiCommandPoller();
           refreshCurrentView();
-          fetchAccountQuota(false);
+          fetchAccountsBundle(false);
         }
       });
     });

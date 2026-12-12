@@ -1,14 +1,14 @@
 /**
  * Shared Theme Design Tokens — Context Inspector (Sidecar & MCP Dashboard)
- * Unified shadcn/ui Neutral Monochrome OKLCH Palette (C = 0)
+ * Unified shadcn/ui Neutral Monochrome OKLCH Palette with Semantic Accents
  *
  * Single source of truth for:
  *   1. sidecars/context-panel/index.html  (<link rel="stylesheet" href="/theme.css">)
  *   2. mcp-app/dashboard.html             (inlined at build time by scripts/build-mcp-app.mjs)
  *
  * How to extend colors in the future:
- *   Adjust semantic tokens (--brand, --status-*, --heat-*, --meter-*) in this file only,
- *   then run `node scripts/build-mcp-app.mjs` (or install.ps1 / install.sh) to update both panels.
+ *   Adjust semantic tokens (--brand, --status-*, --heat-*, --meter-*) in this file only:
+ *   Sidecar loads /theme.css directly, and `node scripts/build-mcp-app.mjs` (invoked by install.sh / install.ps1) inlines it into mcp-app/dashboard.html.
  */
 
 :root,
@@ -54,11 +54,11 @@
   --card-shadow: 0 1px 2px 0 rgba(0, 0, 0, 0.24);
   --pie-unfilled: color-mix(in oklch, var(--foreground) 12%, transparent);
 
-  /* Remaining-Capacity Meter Scale (Isolated from host --primary injection; higher remaining = stronger contrast) */
+  /* Remaining-Capacity Meter Scale (Isolated from host --primary injection; higher remaining = stronger contrast; >= 3.1:1 on --card) */
   --meter-high: oklch(0.95 0 0);
-  --meter-mid: oklch(0.68 0 0);
-  --meter-low: oklch(0.44 0 0);
-  --meter-empty: oklch(0.28 0 0);
+  --meter-mid: oklch(0.75 0 0);
+  --meter-low: oklch(0.60 0 0);
+  --meter-empty: oklch(0.53 0 0);
 
   /* Semantic Status & Brand Tokens (Pure Neutral Monochrome — ready for future expansion) */
   --brand: oklch(0.922 0 0);
@@ -97,6 +97,9 @@
   --chart-3: oklch(0.60 0 0);
   --chart-4: oklch(0.46 0 0);
   --chart-5: oklch(0.34 0 0);
+  --chart-6: oklch(0.53 0 0);
+  --chart-7: oklch(0.68 0 0);
+  --chart-8: oklch(0.84 0 0);
   --chart-track: color-mix(in oklch, var(--foreground) 10%, var(--background));
 
   --bar-1: oklch(0.42 0 0);
@@ -162,7 +165,7 @@
   --secondary: color-mix(in oklch, var(--foreground) 5%, var(--background));
   --secondary-foreground: var(--foreground);
   --muted: color-mix(in oklch, var(--foreground) 4.2%, var(--background));
-  --muted-foreground: var(--color-text-secondary, oklch(0.556 0 0));
+  --muted-foreground: var(--color-text-secondary, oklch(0.49 0 0));
   --accent: color-mix(in oklch, var(--foreground) 6%, var(--background));
   --accent-foreground: var(--foreground);
   --border: var(--color-border-primary, color-mix(in oklch, var(--foreground) 10%, transparent));
@@ -177,11 +180,11 @@
   --card-shadow: 0 1px 2px 0 rgba(9, 9, 11, 0.04);
   --pie-unfilled: color-mix(in oklch, var(--foreground) 11%, transparent);
 
-  /* Remaining-Capacity Meter Scale (Light: deep black when full -> lighter gray as depleted) */
+  /* Remaining-Capacity Meter Scale (Light: deep black when full -> lighter gray as depleted; >= 3.1:1 on --card) */
   --meter-high: oklch(0.18 0 0);
-  --meter-mid: oklch(0.46 0 0);
-  --meter-low: oklch(0.70 0 0);
-  --meter-empty: oklch(0.84 0 0);
+  --meter-mid: oklch(0.42 0 0);
+  --meter-low: oklch(0.56 0 0);
+  --meter-empty: oklch(0.63 0 0);
 
   --brand: oklch(0.205 0 0);
   --brand-foreground: oklch(0.985 0 0);
@@ -199,13 +202,13 @@
   --status-info: var(--status-running);
   --status-info-soft: var(--status-running-soft);
 
-  --accent-green: oklch(0.58 0.16 152);
+  --accent-green: oklch(0.49 0.16 152);
   --accent-green-soft: color-mix(in oklch, var(--accent-green) 12%, transparent);
-  --accent-blue: oklch(0.56 0.17 255);
+  --accent-blue: oklch(0.51 0.17 255);
   --accent-blue-soft: color-mix(in oklch, var(--accent-blue) 12%, transparent);
-  --accent-red: oklch(0.56 0.20 25);
+  --accent-red: oklch(0.50 0.20 25);
   --accent-red-soft: color-mix(in oklch, var(--accent-red) 12%, transparent);
-  --accent-amber: oklch(0.60 0.15 70);
+  --accent-amber: oklch(0.51 0.15 70);
   --accent-amber-soft: color-mix(in oklch, var(--accent-amber) 13%, transparent);
   --task-running: var(--accent-green);
   --task-running-soft: var(--accent-green-soft);
@@ -217,6 +220,9 @@
   --chart-3: oklch(0.52 0 0);
   --chart-4: oklch(0.67 0 0);
   --chart-5: oklch(0.80 0 0);
+  --chart-6: oklch(0.59 0 0);
+  --chart-7: oklch(0.44 0 0);
+  --chart-8: oklch(0.28 0 0);
   --chart-track: color-mix(in oklch, var(--foreground) 8%, var(--background));
 
   --bar-1: oklch(0.22 0 0);
@@ -265,7 +271,7 @@
     --secondary: color-mix(in oklch, var(--foreground) 5%, var(--background));
     --secondary-foreground: var(--foreground);
     --muted: color-mix(in oklch, var(--foreground) 4.2%, var(--background));
-    --muted-foreground: var(--color-text-secondary, oklch(0.556 0 0));
+    --muted-foreground: var(--color-text-secondary, oklch(0.49 0 0));
     --accent: color-mix(in oklch, var(--foreground) 6%, var(--background));
     --accent-foreground: var(--foreground);
     --border: var(--color-border-primary, color-mix(in oklch, var(--foreground) 10%, transparent));
@@ -281,9 +287,9 @@
     --pie-unfilled: color-mix(in oklch, var(--foreground) 11%, transparent);
 
     --meter-high: oklch(0.18 0 0);
-    --meter-mid: oklch(0.46 0 0);
-    --meter-low: oklch(0.70 0 0);
-    --meter-empty: oklch(0.84 0 0);
+    --meter-mid: oklch(0.42 0 0);
+    --meter-low: oklch(0.56 0 0);
+    --meter-empty: oklch(0.63 0 0);
 
     --brand: oklch(0.205 0 0);
     --brand-foreground: oklch(0.985 0 0);
@@ -301,13 +307,13 @@
     --status-info: var(--status-running);
     --status-info-soft: var(--status-running-soft);
 
-    --accent-green: oklch(0.58 0.16 152);
+    --accent-green: oklch(0.49 0.16 152);
     --accent-green-soft: color-mix(in oklch, var(--accent-green) 12%, transparent);
-    --accent-blue: oklch(0.56 0.17 255);
+    --accent-blue: oklch(0.51 0.17 255);
     --accent-blue-soft: color-mix(in oklch, var(--accent-blue) 12%, transparent);
-    --accent-red: oklch(0.56 0.20 25);
+    --accent-red: oklch(0.50 0.20 25);
     --accent-red-soft: color-mix(in oklch, var(--accent-red) 12%, transparent);
-    --accent-amber: oklch(0.60 0.15 70);
+    --accent-amber: oklch(0.51 0.15 70);
     --accent-amber-soft: color-mix(in oklch, var(--accent-amber) 13%, transparent);
     --task-running: var(--accent-green);
     --task-running-soft: var(--accent-green-soft);
@@ -319,6 +325,9 @@
     --chart-3: oklch(0.52 0 0);
     --chart-4: oklch(0.67 0 0);
     --chart-5: oklch(0.80 0 0);
+    --chart-6: oklch(0.59 0 0);
+    --chart-7: oklch(0.44 0 0);
+    --chart-8: oklch(0.28 0 0);
     --chart-track: color-mix(in oklch, var(--foreground) 8%, var(--background));
 
     --bar-1: oklch(0.22 0 0);

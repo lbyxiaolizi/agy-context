@@ -11,6 +11,7 @@
 </head>
 <body>
   <div id="app-shell" class="shell">
+    <div id="sidebar-backdrop" class="sidebar-backdrop" hidden></div>
     <!-- Left Navigation Sidebar (shadcn/ui Dashboard-01) -->
     <aside class="rail" data-slot="sidebar" aria-label="侧边导航栏">
       <div class="rail-brand" data-slot="sidebar-header">
@@ -650,12 +651,19 @@
                   </div>
                 </div>
 
-                <!-- Wide Smooth AreaChart Card -->
+                <!-- Wide Smooth Dual-Axis AreaChart Card -->
                 <div class="card" data-slot="card">
                   <div class="card-header card-header-tight" data-slot="card-header">
                     <div class="card-title-block">
-                      <h2 class="card-title" data-slot="card-title">上下文轮次增长曲线</h2>
+                      <h2 class="card-title" data-slot="card-title">上下文轮次与缓存命中曲线</h2>
                       <span id="se-tl-stats" class="card-subtitle mono" data-slot="card-description">--</span>
+                    </div>
+                    <div class="tl-legend-row card-action" data-slot="card-action">
+                      <span class="tl-legend-item"><span class="tl-legend-line"></span>上下文</span>
+                      <span class="tl-legend-item"><span class="tl-legend-line tl-legend-cache"></span>缓存命中率 (%)</span>
+                      <span class="tl-legend-item"><span class="tl-legend-peak"></span>峰值</span>
+                      <span id="se-tl-legend-cp" class="tl-legend-item" hidden><span class="tl-legend-cp"></span><span id="se-tl-legend-cp-txt">压缩点</span></span>
+                      <span id="se-tl-legend-sw" class="tl-legend-item" hidden><span class="tl-legend-sw"></span><span id="se-tl-legend-sw-txt">切模型</span></span>
                     </div>
                   </div>
                   <div class="card-content" data-slot="card-content">
@@ -664,6 +672,41 @@
                       <div id="se-timeline-empty" class="timeline-empty-overlay" hidden></div>
                     </div>
                     <div id="se-compactions-strip" class="compactions-strip" hidden></div>
+                  </div>
+                </div>
+
+                <!-- 0-Cache Diagnosis Banner + Per-Turn Cache Hit Log Table -->
+                <div id="se-zero-cache-banner" class="alert alert-warn" role="alert" data-slot="alert" hidden></div>
+
+                <div class="card" data-slot="card">
+                  <div class="card-header card-header-tight" data-slot="card-header">
+                    <div class="card-title-block">
+                      <h2 class="card-title" data-slot="card-title">每轮缓存命中记录</h2>
+                      <span class="card-subtitle" data-slot="card-description">左轴上下文体积 · 右轴缓存命中率 · 含 0 缓存诊断</span>
+                    </div>
+                    <span id="se-avg-cache-badge" class="badge badge-secondary card-action" data-slot="card-action">累计命中率 --%</span>
+                  </div>
+                  <div class="card-content" data-slot="card-content">
+                    <div class="table-frame">
+                      <div class="table-region cache-table-scroll" tabindex="0">
+                        <table class="data-table data-table-compact mono">
+                          <caption class="sr-only">每轮对话上下文体积、缓存读取、缓存命中率与输出明细</caption>
+                          <thead>
+                            <tr>
+                              <th scope="col">Turn</th>
+                              <th scope="col" style="text-align:left;">Model</th>
+                              <th scope="col">上下文</th>
+                              <th scope="col">缓存读取</th>
+                              <th scope="col">命中率</th>
+                              <th scope="col">输出</th>
+                            </tr>
+                          </thead>
+                          <tbody id="se-cache-tbody">
+                            <tr><td colspan="6" class="empty-table-cell">暂无每轮缓存记录</td></tr>
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
                   </div>
                 </div>
 
@@ -713,6 +756,10 @@
                 <div class="card-content" data-slot="card-content">
                   <fieldset class="field-set" data-slot="field-set">
                     <legend class="field-legend" data-slot="field-legend" data-variant="label">目标上下文档位</legend>
+                    <div class="preset-status-row mono">
+                      <span id="sy-preset-server-note">当前预设档位: 检测中...</span>
+                      <span id="sy-preset-dirty-badge" class="badge badge-warn" data-slot="badge" hidden>待应用（点击下方按钮生效）</span>
+                    </div>
                     <div id="sy-preset-group" class="radio-card-grid" data-slot="radio-group" role="radiogroup" aria-label="目标上下文档位">
                       <button type="button" class="radio-card" role="radio" data-preset="256k" aria-checked="false">
                         <div class="radio-card-top">
@@ -720,9 +767,9 @@
                           <span class="radio-indicator" aria-hidden="true"></span>
                         </div>
                         <span class="badge badge-secondary fit-badge" data-slot="badge">1.0x 基准</span>
-                        <span class="text-xs text-muted">官方默认窗口</span>
+                        <span class="text-xs text-muted">官方默认窗口 (Stock)</span>
                       </button>
-                      <button type="button" class="radio-card" role="radio" data-preset="512k" aria-checked="true">
+                      <button type="button" class="radio-card" role="radio" data-preset="512k" aria-checked="false">
                         <div class="radio-card-top">
                           <span class="radio-card-size mono">512K</span>
                           <span class="radio-indicator" aria-hidden="true"></span>
@@ -781,10 +828,10 @@
                 </div>
 
                 <div class="card-footer" data-slot="card-footer">
-                  <button type="button" id="sy-restore-btn" class="btn btn-destructive btn-sm" data-slot="button" data-variant="destructive" data-size="sm">还原备份</button>
+                  <button type="button" id="sy-restore-btn" class="btn btn-destructive btn-sm" data-slot="button" data-variant="destructive" data-size="sm">恢复出厂设置</button>
                   <div class="row gap-2">
                     <button type="button" id="sy-recheck-btn" class="btn btn-outline btn-sm" data-slot="button" data-variant="outline" data-size="sm">重新检测</button>
-                    <button type="button" id="sy-unlock-btn" class="btn btn-primary btn-sm" data-slot="button" data-variant="default" data-size="sm">执行解锁</button>
+                    <button type="button" id="sy-unlock-btn" class="btn btn-primary btn-sm" data-slot="button" data-variant="default" data-size="sm">应用上下文设置</button>
                   </div>
                 </div>
               </div>
@@ -830,6 +877,146 @@
                 </div>
               </div>
             </div>
+
+            <!-- Target Kernel Inspector & Built-in System Prompt Editor -->
+            <div id="sy-kernel-card" class="card" data-slot="card">
+              <div class="card-header" data-slot="card-header">
+                <div class="card-title-block">
+                  <h2 class="card-title" data-slot="card-title">
+                    <span>单目标内核深度检测与内置提示词编辑器</span>
+                    <button type="button" class="info-tip-btn" data-tip="查看各目标二进制 SHA-256 指纹、门控偏移、备份基线，并按字节容量安全编辑内置系统提示词" aria-label="内核编辑器说明">
+                      <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/></svg>
+                    </button>
+                  </h2>
+                  <div id="sy-k-backup-dir" class="card-subtitle mono" data-slot="card-description">备份目录: --</div>
+                </div>
+                <div class="row gap-2 card-action" data-slot="card-action">
+                  <span id="sy-k-busy-badge" class="badge badge-warn" data-slot="badge" hidden>检测中...</span>
+                  <button type="button" id="sy-k-reload-btn" class="btn btn-outline btn-sm" data-slot="button" data-variant="outline" data-size="sm">扫描目标</button>
+                </div>
+              </div>
+
+              <div class="card-content" data-slot="card-content">
+                <div id="sy-k-unsupported-notice" class="alert alert-warn" role="status" data-slot="alert" hidden>
+                  <div class="alert-body">
+                    <svg class="icon alert-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="12" x2="12" y1="8" y2="12"/><line x1="12" x2="12.01" y1="16" y2="16"/></svg>
+                    <div class="min-w-0">
+                      <div class="alert-title">当前 MCP 服务未暴露内核深度检测工具</div>
+                      <div id="sy-k-unsupported-desc" class="alert-desc">需要支持 app_customization_* 工具的新版 MCP 服务，请完成更新并重启 Antigravity 后重试。</div>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="stack gap-2">
+                  <label class="field-legend" for="sy-k-target-select">目标程序 (Language Server / CLI)</label>
+                  <select id="sy-k-target-select" class="kernel-select" aria-label="选择内核目标"></select>
+                </div>
+
+                <div id="sy-k-err" class="alert alert-crit" role="alert" data-slot="alert" hidden></div>
+                <div id="sy-k-warn" class="alert alert-warn" role="status" data-slot="alert" hidden></div>
+                <div id="sy-k-msg" class="alert" role="status" data-slot="alert" hidden></div>
+
+                <div class="kernel-meta-grid">
+                  <div class="kernel-info-box">
+                    <span class="text-xs text-muted">目标路径</span>
+                    <span id="sy-k-path" class="mono text-xs break-all">--</span>
+                    <span class="text-xs text-muted mt-1">SHA-256 指纹</span>
+                    <span id="sy-k-hash" class="mono kernel-hash-val">--</span>
+                  </div>
+                  <div class="kernel-info-box">
+                    <div class="kernel-kv-row">
+                      <span class="text-muted">格式 / 架构</span>
+                      <span id="sy-k-arch" class="mono">--</span>
+                    </div>
+                    <div class="kernel-kv-row">
+                      <span class="text-muted">门禁支持</span>
+                      <span id="sy-k-supported" class="mono">--</span>
+                    </div>
+                    <div class="kernel-kv-row">
+                      <span class="text-muted">当前磁盘模式</span>
+                      <span id="sy-k-mode" class="mono">--</span>
+                    </div>
+                    <div id="sy-k-reason-row" class="stack gap-1" hidden>
+                      <span class="text-xs text-muted">检测说明</span>
+                      <span id="sy-k-reason" class="text-xs text-muted">--</span>
+                    </div>
+                    <div class="kernel-kv-row">
+                      <span class="text-muted">原始备份基线</span>
+                      <span id="sy-k-backup" class="mono">--</span>
+                    </div>
+                    <div id="sy-k-backup-path-row" class="stack gap-1" hidden>
+                      <span class="text-xs text-muted">备份路径</span>
+                      <span id="sy-k-backup-path" class="mono kernel-hash-val">--</span>
+                    </div>
+                    <div id="sy-k-rebaseline-row" class="row-between gap-2" hidden>
+                      <span class="text-xs text-muted">检测到官方原版更新</span>
+                      <button type="button" id="sy-k-rebaseline-btn" class="btn btn-outline btn-xs" data-slot="button" data-variant="outline" data-size="xs">重建备份基线</button>
+                    </div>
+                  </div>
+                </div>
+
+                <details class="kernel-details">
+                  <summary>查看门控偏移明细 (<span id="sy-k-gates-count" class="mono">0</span>)</summary>
+                  <div id="sy-k-gates-list" class="kernel-gate-list"></div>
+                </details>
+
+                <div class="kernel-mode-bar">
+                  <div class="row-wrap gap-2">
+                    <span class="text-xs font-medium">单目标上下文模式</span>
+                    <div role="group" aria-label="单目标上下文模式" class="toggle-group" id="sy-k-mode-group">
+                      <button type="button" class="toggle-group-item" data-k-mode="stock" aria-pressed="false">原生 (Stock)</button>
+                      <button type="button" class="toggle-group-item" data-k-mode="512k" aria-pressed="false">512K</button>
+                      <button type="button" class="toggle-group-item" data-k-mode="900k" aria-pressed="false">900K</button>
+                      <button type="button" class="toggle-group-item" data-k-mode="dynamic" aria-pressed="false">动态上限</button>
+                    </div>
+                  </div>
+                  <button type="button" id="sy-k-apply-mode-btn" class="btn btn-outline btn-sm" data-slot="button" data-variant="outline" data-size="sm" disabled>应用至当前目标</button>
+                </div>
+
+                <div class="kernel-editor-section">
+                  <div class="row-between gap-2">
+                    <div class="stack gap-1">
+                      <h3 class="card-title">内置系统提示词编辑器 (Built-in Prompts)</h3>
+                      <span class="text-xs text-muted">实时校验 UTF-8 字节容量与 Go 模板语法 {{ }}，提交前需经确认弹窗写入</span>
+                    </div>
+                    <span id="sy-k-dirty-badge" class="badge badge-warn" data-slot="badge" hidden>有未保存草稿</span>
+                  </div>
+
+                  <div class="row-wrap gap-2">
+                    <select id="sy-k-tpl-select" class="kernel-select flex-1" aria-label="选择内置提示词槽位"></select>
+                    <span id="sy-k-tpl-meta" class="badge badge-secondary shrink-0" data-slot="badge">--</span>
+                  </div>
+
+                  <textarea id="sy-k-tpl-editor" class="kernel-editor-textarea mono" spellcheck="false" placeholder="选择上方提示词槽位以查看或编辑内容" aria-label="提示词内容编辑器"></textarea>
+
+                  <div class="kernel-byte-row">
+                    <div class="progress-track">
+                      <div id="sy-k-byte-bar" class="progress-fill" style="width: 0%;"></div>
+                    </div>
+                    <span id="sy-k-byte-text" class="mono text-xs text-muted shrink-0">0 / 0 字节 (UTF-8)</span>
+                  </div>
+
+                  <div id="sy-k-tpl-validation" class="alert alert-crit" role="alert" data-slot="alert" hidden></div>
+
+                  <div class="row-between gap-2">
+                    <div class="field field-horizontal" data-slot="field" data-orientation="horizontal">
+                      <input type="checkbox" role="switch" id="sy-k-reset-toggle" class="ui-switch" data-slot="switch" />
+                      <label class="field-label" data-slot="field-label" for="sy-k-reset-toggle">重置全部提示词为官方原厂内容</label>
+                    </div>
+                    <div class="row-wrap gap-2">
+                      <button type="button" id="sy-k-discard-btn" class="btn btn-ghost btn-sm" data-slot="button" data-variant="ghost" data-size="sm" disabled>放弃草稿</button>
+                      <button type="button" id="sy-k-clear-btn" class="btn btn-outline btn-sm" data-slot="button" data-variant="outline" data-size="sm" disabled>清空槽位</button>
+                      <button type="button" id="sy-k-save-tpl-btn" class="btn btn-primary btn-sm" data-slot="button" data-variant="default" data-size="sm" disabled>应用提示词修改</button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <div class="card-footer" data-slot="card-footer">
+                <button type="button" id="sy-k-restore-all-btn" class="btn btn-destructive btn-sm" data-slot="button" data-variant="destructive" data-size="sm" disabled>恢复当前目标完整原始备份</button>
+                <span class="text-xs text-muted">所有落盘修改均需重启 Antigravity 客户端后生效</span>
+              </div>
+            </div>
           </section>
 
         </div>
@@ -841,7 +1028,7 @@
   <dialog id="restart-dialog" class="ui-dialog" data-slot="alert-dialog-content" closedby="any" aria-labelledby="dlg-title">
     <div class="dialog-head" data-slot="alert-dialog-header">
       <h2 id="dlg-title" class="dialog-title" data-slot="alert-dialog-title">重启 Antigravity 使账号生效</h2>
-      <p class="dialog-desc" data-slot="alert-dialog-description">
+      <p id="dlg-desc" class="dialog-desc" data-slot="alert-dialog-description">
         已切换至账号 <strong id="dlg-target-acct" class="mono dialog-target-acct">--</strong>，需要重启 Antigravity 客户端完成会话与凭证切换。
       </p>
       <div id="dlg-error" role="alert" data-slot="alert" data-variant="destructive" class="alert alert-crit dialog-error-msg" hidden></div>
