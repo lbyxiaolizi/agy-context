@@ -5,6 +5,29 @@
  */
 
 export const LATEST_PROTOCOL_VERSION = '2026-01-26';
+const DEFAULT_RPC_TIMEOUT_MS = 120000;
+const MAX_PROGRESS_WALL_MS = 300000;
+const CSS_CUSTOM_PROP_RE = /^--[a-zA-Z0-9_-]+$/;
+
+function isPlainObject(val) {
+  return Boolean(val && typeof val === 'object' && !Array.isArray(val));
+}
+
+function deepMergeObjects(base, patch) {
+  const out = isPlainObject(base) ? { ...base } : {};
+  if (!isPlainObject(patch)) return out;
+  for (const [key, value] of Object.entries(patch)) {
+    if (value === undefined) continue;
+    if (isPlainObject(value) && isPlainObject(out[key])) {
+      out[key] = deepMergeObjects(out[key], value);
+    } else if (isPlainObject(value)) {
+      out[key] = deepMergeObjects({}, value);
+    } else {
+      out[key] = value;
+    }
+  }
+  return out;
+}
 
 export function applyDocumentTheme(theme) {
   if (typeof document === 'undefined' || !theme) return;
@@ -18,8 +41,8 @@ export function applyHostStyleVariables(vars, target) {
   const el = target || (typeof document !== 'undefined' ? document.documentElement : null);
   if (!el || !el.style) return;
   for (const [key, value] of Object.entries(vars)) {
-    if (value !== undefined) {
-      el.style.setProperty(key, value);
+    if (value !== undefined && value !== null && CSS_CUSTOM_PROP_RE.test(key)) {
+      el.style.setProperty(key, String(value));
     }
   }
 }
@@ -31,6 +54,7 @@ export class App {
     this._options = options || { autoResize: true };
     this._nextId = 1;
     this._pending = new Map();
+    this._progressToId = new Map();
     this._hostCapabilities = undefined;
     this._hostInfo = undefined;
     this._hostContext = undefined;
@@ -45,9 +69,11 @@ export class App {
     this.ontoolresult = undefined;
     this.ontoolcancelled = undefined;
     this.onhostcontextchanged = undefined;
+    this.onprogress = undefined;
     this.onteardown = undefined;
 
     this._onMessage = (event) => {
+      if (!this._connected) return;
       if (this._source && event?.source !== this._source) return;
       const msg = event?.data;
       if (!msg || typeof msg !== 'object' || msg.jsonrpc !== '2.0') return;
@@ -56,6 +82,9 @@ export class App {
         const pending = this._pending.get(msg.id);
         if (!pending) return;
         this._pending.delete(msg.id);
+        if (pending.progressToken !== undefined) {
+          this._progressToId.delete(pending.progressToken);
+        }
         clearTimeout(pending.timer);
         if (msg.error) {
           pending.reject(new Error(msg.error.message || 'MCP App RPC error'));
@@ -131,15 +160,17 @@ export class App {
         this.ontoolcancelled?.(params);
         break;
       case 'ui/notifications/host-context-changed':
-        this._hostContext = { ...(this._hostContext || {}), ...params };
+        this._hostContext = deepMergeObjects(this._hostContext, params);
         this.onhostcontextchanged?.(params);
         break;
       case 'notifications/progress': {
         const token = params.progressToken;
         if (token !== undefined) {
-          const entry = this._pending.get(token);
+          const reqId = this._progressToId.has(token) ? this._progressToId.get(token) : token;
+          const entry = this._pending.get(reqId);
           if (entry?.resetTimer) entry.resetTimer();
         }
+        this.onprogress?.(params);
         break;
       }
       default:
@@ -148,38 +179,70 @@ export class App {
   }
 
   _post(message) {
-    if (!this._target || typeof this._target.postMessage !== 'function') return;
+    if (!this._connected || !this._target || typeof this._target.postMessage !== 'function') return;
     this._target.postMessage(message, '*');
   }
 
   notification({ method, params }) {
+    if (!this._connected) return;
     const payload = params !== undefined ? { jsonrpc: '2.0', method, params } : { jsonrpc: '2.0', method };
     this._post(payload);
   }
 
-  request({ method, params }, { timeoutMs = 60000 } = {}) {
+  request({ method, params }, { timeoutMs = DEFAULT_RPC_TIMEOUT_MS, maxTotalTimeoutMs = MAX_PROGRESS_WALL_MS } = {}) {
     if (!this._connected) {
       return Promise.reject(new Error('App not connected'));
     }
     const id = this._nextId++;
+    const effectiveMaxWall = Math.max(timeoutMs, maxTotalTimeoutMs);
+    const createdAt = Date.now();
+    let requestParams = params;
+    let progressToken;
+
+    if (params && typeof params === 'object' && !Array.isArray(params)) {
+      if (params._meta && params._meta.progressToken !== undefined) {
+        progressToken = params._meta.progressToken;
+      } else if (method === 'tools/call') {
+        progressToken = id;
+        requestParams = {
+          ...params,
+          _meta: { ...(params._meta || {}), progressToken }
+        };
+      }
+    }
+
     return new Promise((resolve, reject) => {
-      const startTimer = () => setTimeout(() => {
+      const expire = () => {
         if (!this._pending.delete(id)) return;
+        if (progressToken !== undefined) {
+          this._progressToId.delete(progressToken);
+        }
         reject(new Error(`Request timed out: ${method}`));
-      }, timeoutMs);
+      };
+
+      const startTimer = (delayMs) => setTimeout(expire, Math.max(1, delayMs));
 
       const entry = {
         resolve,
         reject,
-        timer: startTimer(),
+        progressToken,
+        timer: startTimer(Math.min(timeoutMs, effectiveMaxWall)),
         resetTimer: () => {
+          const elapsed = Date.now() - createdAt;
+          const remainingCap = effectiveMaxWall - elapsed;
+          if (remainingCap <= 0) return;
           clearTimeout(entry.timer);
-          entry.timer = startTimer();
+          entry.timer = startTimer(Math.min(timeoutMs, remainingCap));
         }
       };
+
       this._pending.set(id, entry);
-      const payload = params !== undefined
-        ? { jsonrpc: '2.0', id, method, params }
+      if (progressToken !== undefined) {
+        this._progressToId.set(progressToken, id);
+      }
+
+      const payload = requestParams !== undefined
+        ? { jsonrpc: '2.0', id, method, params: requestParams }
         : { jsonrpc: '2.0', id, method };
       this._post(payload);
     });
@@ -199,17 +262,27 @@ export class App {
   setupSizeChangedNotifications() {
     if (typeof ResizeObserver === 'undefined' || typeof document === 'undefined') return () => {};
     let scheduled = false;
+    let disposed = false;
+    let rafId = null;
+    let timeoutId = null;
     let lastWidth = 0;
     let lastHeight = 0;
+
     const measure = () => {
       scheduled = false;
+      rafId = null;
+      timeoutId = null;
+      if (disposed || !this._connected) return;
       const root = document.documentElement;
       if (!root) return;
-      const prevHeight = root.style.height;
-      root.style.height = 'max-content';
-      const height = Math.ceil(root.getBoundingClientRect().height);
-      root.style.height = prevHeight;
-      const width = Math.ceil(window.innerWidth || 0);
+      const body = document.body;
+      const height = Math.ceil(Math.max(
+        root.scrollHeight || 0,
+        root.offsetHeight || 0,
+        body?.scrollHeight || 0,
+        body?.offsetHeight || 0
+      ));
+      const width = Math.ceil(window.innerWidth || root.clientWidth || 0);
       if (width !== lastWidth || height !== lastHeight) {
         lastWidth = width;
         lastHeight = height;
@@ -219,20 +292,35 @@ export class App {
         });
       }
     };
+
     const trigger = () => {
-      if (scheduled) return;
+      if (disposed || scheduled) return;
       scheduled = true;
       if (typeof requestAnimationFrame === 'function') {
-        requestAnimationFrame(measure);
+        rafId = requestAnimationFrame(measure);
       } else {
-        setTimeout(measure, 16);
+        timeoutId = setTimeout(measure, 16);
       }
     };
+
     trigger();
     const observer = new ResizeObserver(trigger);
     observer.observe(document.documentElement);
     if (document.body) observer.observe(document.body);
-    return () => observer.disconnect();
+
+    return () => {
+      disposed = true;
+      scheduled = false;
+      if (rafId !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+      if (timeoutId !== null) {
+        clearTimeout(timeoutId);
+        timeoutId = null;
+      }
+      observer.disconnect();
+    };
   }
 
   async connect(target = typeof window !== 'undefined' ? window.parent : null, source = target, { initTimeoutMs = 8000 } = {}) {
@@ -290,5 +378,8 @@ export class App {
       entry.reject(err);
     }
     this._pending.clear();
+    this._progressToId.clear();
+    this._target = null;
+    this._source = null;
   }
 }
