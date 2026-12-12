@@ -9,6 +9,7 @@ import path from 'node:path';
 import os from 'node:os';
 import http from 'node:http';
 import https from 'node:https';
+import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
 import {
@@ -28,43 +29,192 @@ try {
   DatabaseSync = null;
 }
 
-const APP_DATA_DIR = process.env.ANTIGRAVITY_APP_DATA_DIR || path.join(os.homedir(), '.gemini', 'antigravity');
-const PLUGIN_DATA_DIR = path.join(APP_DATA_DIR, 'plugin_data', 'agy-context');
-const DISMISSED_UNREAD_FILE = path.join(PLUGIN_DATA_DIR, 'dismissed-unread.json');
 const UNREAD_MAX_AGE_MS = 14 * 24 * 60 * 60 * 1000;
 const UNREAD_TIME_TOLERANCE_MS = 1500;
-const TRANSCRIPT_TAIL_BYTES = 512 * 1024;
+const TRANSCRIPT_CHUNK_BYTES = 256 * 1024;
+const MAX_SINGLE_LINE_BYTES = 16 * 1024 * 1024;
 const ANNOTATION_META_CACHE_MAX = 200;
 const ANNOTATION_MISSING_TTL_MS = 5000;
 const KNOWN_WORKSPACES_CACHE_TTL_MS = 30000;
+const DISMISSED_LOCK_TIMEOUT_MS = 5000;
+const DISMISSED_LOCK_STALE_MS = 10000;
 
 const transcriptProgressCache = new Map();
 const annotationMetaCache = new Map();
 let dismissedMapCache = null;
 let knownWorkspacesCache = null;
+let knownWorkspacesAppDataDir = '';
+const SYNC_SLEEP_ARR = new Int32Array(new SharedArrayBuffer(4));
+
+function getAppDataDir() {
+  return process.env.ANTIGRAVITY_APP_DATA_DIR || path.join(os.homedir(), '.gemini', 'antigravity');
+}
+
+function getPluginDataDir() {
+  if (process.env.AGY_CONTEXT_PLUGIN_DATA_DIR) {
+    return path.resolve(process.env.AGY_CONTEXT_PLUGIN_DATA_DIR);
+  }
+  return path.join(getAppDataDir(), 'plugin_data', 'agy-context');
+}
+
+function getDismissedUnreadFile() {
+  return path.join(getPluginDataDir(), 'dismissed-unread.json');
+}
+
+function getDismissedLockFile() {
+  return path.join(getPluginDataDir(), '.dismissed-unread.lock');
+}
 
 function ensurePluginDataDir() {
-  if (!fs.existsSync(PLUGIN_DATA_DIR)) {
-    fs.mkdirSync(PLUGIN_DATA_DIR, { recursive: true });
+  const dir = getPluginDataDir();
+  if (!fs.existsSync(dir)) {
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  }
+  if (process.platform !== 'win32') {
+    try { fs.chmodSync(dir, 0o700); } catch {}
+  }
+  return dir;
+}
+
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === 'EPERM';
+  }
+}
+
+function inspectStaleDismissedLock(lockPath) {
+  try {
+    const raw = fs.readFileSync(lockPath, 'utf8');
+    const st = fs.statSync(lockPath);
+    let parsed = null;
+    try { parsed = JSON.parse(raw); } catch {}
+    const pid = Number(parsed?.pid);
+    const createdAt = Number(parsed?.createdAt) || st.mtimeMs || 0;
+    const deadPid = Number.isInteger(pid) && pid > 0 && pid !== process.pid && !isPidAlive(pid);
+    if (deadPid || (Date.now() - createdAt) >= DISMISSED_LOCK_STALE_MS) {
+      return { stale: true, raw };
+    }
+    return { stale: false, raw };
+  } catch (err) {
+    if (err?.code === 'ENOENT') return { stale: true, raw: null };
+    return { stale: false, raw: null };
+  }
+}
+
+function releaseDismissedLock(lockPath, nonce) {
+  try {
+    const cur = fs.readFileSync(lockPath, 'utf8');
+    if (cur.includes(nonce)) {
+      fs.unlinkSync(lockPath);
+    }
+  } catch {}
+}
+
+function withDismissedLockSync(fn) {
+  ensurePluginDataDir();
+  const lockPath = getDismissedLockFile();
+  const nonce = crypto.randomBytes(8).toString('hex');
+  const deadline = Date.now() + DISMISSED_LOCK_TIMEOUT_MS;
+
+  while (true) {
+    try {
+      const payload = JSON.stringify({ pid: process.pid, createdAt: Date.now(), nonce });
+      fs.writeFileSync(lockPath, payload, { encoding: 'utf8', flag: 'wx', mode: 0o600 });
+      if (process.platform !== 'win32') {
+        try { fs.chmodSync(lockPath, 0o600); } catch {}
+      }
+      break;
+    } catch (err) {
+      if (err?.code !== 'EEXIST') throw err;
+      const info = inspectStaleDismissedLock(lockPath);
+      if (info.stale) {
+        if (info.raw !== null) {
+          Atomics.wait(SYNC_SLEEP_ARR, 0, 0, 5);
+          try {
+            if (fs.readFileSync(lockPath, 'utf8') === info.raw) {
+              fs.unlinkSync(lockPath);
+            }
+          } catch {}
+        }
+        continue;
+      }
+      if (Date.now() >= deadline) {
+        throw new Error('获取已读状态文件锁超时 (.dismissed-unread.lock)');
+      }
+      Atomics.wait(SYNC_SLEEP_ARR, 0, 0, 15);
+    }
+  }
+
+  try {
+    return fn();
+  } finally {
+    releaseDismissedLock(lockPath, nonce);
+  }
+}
+
+async function withDismissedLockAsync(fn) {
+  ensurePluginDataDir();
+  const lockPath = getDismissedLockFile();
+  const nonce = crypto.randomBytes(8).toString('hex');
+  const deadline = Date.now() + DISMISSED_LOCK_TIMEOUT_MS;
+
+  while (true) {
+    try {
+      const payload = JSON.stringify({ pid: process.pid, createdAt: Date.now(), nonce });
+      await fs.promises.writeFile(lockPath, payload, { encoding: 'utf8', flag: 'wx', mode: 0o600 });
+      if (process.platform !== 'win32') {
+        try { fs.chmodSync(lockPath, 0o600); } catch {}
+      }
+      break;
+    } catch (err) {
+      if (err?.code !== 'EEXIST') throw err;
+      const info = inspectStaleDismissedLock(lockPath);
+      if (info.stale) {
+        if (info.raw !== null) {
+          await new Promise(r => setTimeout(r, 5));
+          try {
+            if (fs.readFileSync(lockPath, 'utf8') === info.raw) {
+              fs.unlinkSync(lockPath);
+            }
+          } catch {}
+        }
+        continue;
+      }
+      if (Date.now() >= deadline) {
+        throw new Error('获取已读状态文件锁超时 (.dismissed-unread.lock)');
+      }
+      await new Promise(r => setTimeout(r, 15));
+    }
+  }
+
+  try {
+    return await fn();
+  } finally {
+    releaseDismissedLock(lockPath, nonce);
   }
 }
 
 function readDismissedMap() {
+  const filePath = getDismissedUnreadFile();
   let st;
   try {
-    st = fs.statSync(DISMISSED_UNREAD_FILE);
+    st = fs.statSync(filePath);
   } catch (err) {
     if (err?.code === 'ENOENT' || err?.code === 'ENOTDIR') {
       dismissedMapCache = null;
     }
     return {};
   }
-  const cacheKey = `${st.mtimeMs}:${st.size}`;
+  const cacheKey = `${filePath}|${st.mtimeMs}:${st.size}`;
   if (dismissedMapCache && dismissedMapCache.key === cacheKey) {
     return { ...dismissedMapCache.data };
   }
   try {
-    const parsed = JSON.parse(fs.readFileSync(DISMISSED_UNREAD_FILE, 'utf8'));
+    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
     const data = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
     dismissedMapCache = { key: cacheKey, data };
     return { ...data };
@@ -75,21 +225,25 @@ function readDismissedMap() {
 
 function writeDismissedMap(map) {
   ensurePluginDataDir();
+  const filePath = getDismissedUnreadFile();
   const entries = Object.entries(map)
     .sort((a, b) => (Number(b[1]) || 0) - (Number(a[1]) || 0))
     .slice(0, 500);
   const normalized = Object.fromEntries(entries);
-  const tmpPath = `${DISMISSED_UNREAD_FILE}.tmp.${process.pid}.${Date.now()}`;
-  fs.writeFileSync(tmpPath, JSON.stringify(normalized, null, 2), 'utf8');
+  const tmpPath = `${filePath}.tmp.${process.pid}.${Date.now()}`;
+  fs.writeFileSync(tmpPath, JSON.stringify(normalized, null, 2), { encoding: 'utf8', mode: 0o600 });
   try {
-    fs.renameSync(tmpPath, DISMISSED_UNREAD_FILE);
+    fs.renameSync(tmpPath, filePath);
+    if (process.platform !== 'win32') {
+      try { fs.chmodSync(filePath, 0o600); } catch {}
+    }
   } catch (err) {
     try { fs.unlinkSync(tmpPath); } catch {}
     throw err;
   }
   try {
-    const st = fs.statSync(DISMISSED_UNREAD_FILE);
-    dismissedMapCache = { key: `${st.mtimeMs}:${st.size}`, data: normalized };
+    const st = fs.statSync(filePath);
+    dismissedMapCache = { key: `${filePath}|${st.mtimeMs}:${st.size}`, data: normalized };
   } catch {
     dismissedMapCache = null;
   }
@@ -99,29 +253,63 @@ export function markTaskRead(conversationId, updateTimeMs = Date.now()) {
   if (!conversationId || typeof conversationId !== 'string') {
     return { success: false, error: 'Missing conversationId' };
   }
-  const map = readDismissedMap();
-  const ts = Number(updateTimeMs) || Date.now();
-  map[conversationId] = Math.max(ts, Number(map[conversationId]) || 0);
-  writeDismissedMap(map);
-  return { success: true, conversationId, readAt: map[conversationId] };
+  return withDismissedLockSync(() => {
+    const map = readDismissedMap();
+    const ts = Number(updateTimeMs) || Date.now();
+    map[conversationId] = Math.max(ts, Number(map[conversationId]) || 0);
+    writeDismissedMap(map);
+    return { success: true, conversationId, readAt: map[conversationId] };
+  });
 }
 
 export function markAllTasksRead(items = []) {
-  const map = readDismissedMap();
-  const now = Date.now();
-  let count = 0;
-  for (const item of items) {
-    if (!item?.id) continue;
-    const ts = Number(item.updateTimeMs) || now;
-    map[item.id] = Math.max(ts, Number(map[item.id]) || 0);
-    count++;
+  return withDismissedLockSync(() => {
+    const map = readDismissedMap();
+    const now = Date.now();
+    let count = 0;
+    for (const item of items) {
+      if (!item?.id) continue;
+      const ts = Number(item.updateTimeMs) || now;
+      map[item.id] = Math.max(ts, Number(map[item.id]) || 0);
+      count++;
+    }
+    writeDismissedMap(map);
+    return { success: true, count };
+  });
+}
+
+export async function markTaskReadAsync(conversationId, updateTimeMs = Date.now()) {
+  if (!conversationId || typeof conversationId !== 'string') {
+    return { success: false, error: 'Missing conversationId' };
   }
-  writeDismissedMap(map);
-  return { success: true, count };
+  return withDismissedLockAsync(() => {
+    const map = readDismissedMap();
+    const ts = Number(updateTimeMs) || Date.now();
+    map[conversationId] = Math.max(ts, Number(map[conversationId]) || 0);
+    writeDismissedMap(map);
+    return { success: true, conversationId, readAt: map[conversationId] };
+  });
+}
+
+export async function markAllTasksReadAsync(items = []) {
+  return withDismissedLockAsync(() => {
+    const map = readDismissedMap();
+    const now = Date.now();
+    let count = 0;
+    for (const item of items) {
+      if (!item?.id) continue;
+      const ts = Number(item.updateTimeMs) || now;
+      map[item.id] = Math.max(ts, Number(map[item.id]) || 0);
+      count++;
+    }
+    writeDismissedMap(map);
+    return { success: true, count };
+  });
 }
 
 let inflightApiFetch = null;
-let cachedApiList = { ts: 0, data: null };
+let inflightApiPageSize = 0;
+let cachedApiList = { ts: 0, pageSize: 0, data: null };
 const API_CACHE_TTL_MS = 3000;
 
 /**
@@ -129,15 +317,18 @@ const API_CACHE_TTL_MS = 3000;
  * @param {{ pageSize?: number }} [options]
  * @returns {Promise<Array|null>}
  */
-async function fetchConversationsViaApi({ pageSize = 40 } = {}) {
+async function fetchConversationsViaApi({ pageSize = 60 } = {}) {
+  const reqPageSize = Math.max(1, Number(pageSize) || 60);
   const now = Date.now();
-  if (cachedApiList.data && (now - cachedApiList.ts) < API_CACHE_TTL_MS) {
+  if (cachedApiList.data && (now - cachedApiList.ts) < API_CACHE_TTL_MS && cachedApiList.pageSize >= reqPageSize) {
     return cachedApiList.data;
   }
-  if (inflightApiFetch) return inflightApiFetch;
+  if (inflightApiFetch && inflightApiPageSize >= reqPageSize) {
+    return inflightApiFetch;
+  }
 
   const callCandidate = (cand) => new Promise((resolve) => {
-    const body = JSON.stringify({ pageSize, includeArchived: false });
+    const body = JSON.stringify({ pageSize: reqPageSize, includeArchived: false });
     const client = cand.protocol === 'https' ? https : http;
     const req = client.request({
       hostname: cand.hostname || '127.0.0.1',
@@ -168,6 +359,7 @@ async function fetchConversationsViaApi({ pageSize = 40 } = {}) {
           resolve(null);
         }
       });
+      res.on('error', () => resolve(null));
     });
     req.on('error', () => resolve(null));
     req.on('timeout', () => { req.destroy(); resolve(null); });
@@ -175,7 +367,15 @@ async function fetchConversationsViaApi({ pageSize = 40 } = {}) {
     req.end();
   });
 
-  inflightApiFetch = (async () => {
+  const commitApiCache = (resList) => {
+    const tsNow = Date.now();
+    const expired = !cachedApiList.data || (tsNow - cachedApiList.ts) >= API_CACHE_TTL_MS;
+    if (expired || reqPageSize >= cachedApiList.pageSize) {
+      cachedApiList = { ts: tsNow, pageSize: reqPageSize, data: resList };
+    }
+  };
+
+  const work = (async () => {
     try {
       const envAddr = process.env.ANTIGRAVITY_LS_ADDRESS;
       const envCsrf = process.env.ANTIGRAVITY_CSRF_TOKEN;
@@ -191,7 +391,7 @@ async function fetchConversationsViaApi({ pageSize = 40 } = {}) {
             csrf: envCsrf
           });
           if (direct) {
-            cachedApiList = { ts: Date.now(), data: direct };
+            commitApiCache(direct);
             return direct;
           }
         }
@@ -206,21 +406,27 @@ async function fetchConversationsViaApi({ pageSize = 40 } = {}) {
           csrf: c.csrf
         });
         if (res) {
-          cachedApiList = { ts: Date.now(), data: res };
+          commitApiCache(res);
           return res;
         }
       }
       return null;
     } finally {
-      inflightApiFetch = null;
+      if (inflightApiFetch === work) {
+        inflightApiFetch = null;
+        inflightApiPageSize = 0;
+      }
     }
   })();
 
-  return inflightApiFetch;
+  inflightApiFetch = work;
+  inflightApiPageSize = reqPageSize;
+  return work;
 }
 
 /**
  * Read conversation_summaries.db for workspace_uris, step_count, subagent tree, and status
+ * Queries parent rows and subagent aggregate counts separately so subagents never starve parents.
  * @param {number} limit
  * @returns {{ byId: Map<string, object>, subagentCounts: Map<string, {total: number, running: number}>, recentRows: Array }}
  */
@@ -230,13 +436,14 @@ function readConversationSummaries(limit = 200) {
   const recentRows = [];
   if (!DatabaseSync) return { byId, subagentCounts, recentRows };
 
-  const dbPath = path.join(APP_DATA_DIR, 'conversation_summaries.db');
+  const dbPath = path.join(getAppDataDir(), 'conversation_summaries.db');
   if (!fs.existsSync(dbPath)) return { byId, subagentCounts, recentRows };
 
+  const parentLimit = Math.max(1, Number(limit) || 200);
   let db = null;
   try {
     db = new DatabaseSync(dbPath, { readOnly: true });
-    const rows = db.prepare(`
+    const parentRows = db.prepare(`
       SELECT
         conversation_id,
         title,
@@ -252,25 +459,40 @@ function readConversationSummaries(limit = 200) {
         killed,
         last_user_input_time
       FROM conversation_summaries
+      WHERE (parent_conversation_id IS NULL OR parent_conversation_id = '')
+        AND COALESCE(nesting_depth, 0) = 0
       ORDER BY last_modified_time DESC
       LIMIT ?
-    `).all(Math.max(limit * 3, 400));
+    `).all(parentLimit);
 
-    for (const row of rows) {
-      const parentId = String(row.parent_conversation_id || '').trim();
-      if (parentId) {
-        const cur = subagentCounts.get(parentId) || { total: 0, running: 0 };
-        cur.total += 1;
-        if (row.status === 'CASCADE_RUN_STATUS_RUNNING' || Number(row.not_fully_idle) === 1) {
-          cur.running += 1;
-        }
-        subagentCounts.set(parentId, cur);
-        continue;
-      }
+    for (const row of parentRows) {
       byId.set(row.conversation_id, row);
-      if (recentRows.length < limit) {
-        recentRows.push(row);
-      }
+      recentRows.push(row);
+    }
+
+    const subRows = db.prepare(`
+      SELECT
+        parent_conversation_id,
+        COUNT(*) AS total,
+        SUM(
+          CASE
+            WHEN COALESCE(killed, 0) != 1
+             AND (status = 'CASCADE_RUN_STATUS_RUNNING' OR not_fully_idle = 1)
+            THEN 1 ELSE 0
+          END
+        ) AS running
+      FROM conversation_summaries
+      WHERE parent_conversation_id IS NOT NULL AND parent_conversation_id != ''
+      GROUP BY parent_conversation_id
+    `).all();
+
+    for (const sr of subRows) {
+      const parentId = String(sr.parent_conversation_id || '').trim();
+      if (!parentId) continue;
+      subagentCounts.set(parentId, {
+        total: Number(sr.total) || 0,
+        running: Number(sr.running) || 0
+      });
     }
   } catch {
     // Fallback gracefully when DB is locked or unavailable
@@ -301,19 +523,21 @@ function readAnnotationMeta(conversationId) {
   const empty = { lastUserViewTimeMs: 0, pinned: false, archived: false, title: '' };
   if (!conversationId || !/^[a-zA-Z0-9_-]+$/.test(conversationId)) return empty;
 
-  const cached = annotationMetaCache.get(conversationId);
+  const appDataDir = getAppDataDir();
+  const cacheLookupKey = `${appDataDir}|${conversationId}`;
+  const cached = annotationMetaCache.get(cacheLookupKey);
   if (cached?.missing && (Date.now() - cached.checkedAt) < ANNOTATION_MISSING_TTL_MS) {
-    setAnnotationMetaCache(conversationId, cached);
+    setAnnotationMetaCache(cacheLookupKey, cached);
     return cached.data;
   }
 
-  const pbtxtPath = path.join(APP_DATA_DIR, 'annotations', `${conversationId}.pbtxt`);
+  const pbtxtPath = path.join(appDataDir, 'annotations', `${conversationId}.pbtxt`);
   let st;
   try {
     st = fs.statSync(pbtxtPath);
   } catch (err) {
     if (err?.code === 'ENOENT' || err?.code === 'ENOTDIR') {
-      setAnnotationMetaCache(conversationId, {
+      setAnnotationMetaCache(cacheLookupKey, {
         missing: true,
         checkedAt: Date.now(),
         key: '',
@@ -325,7 +549,7 @@ function readAnnotationMeta(conversationId) {
 
   const cacheKey = `${st.mtimeMs}:${st.size}`;
   if (cached && !cached.missing && cached.key === cacheKey) {
-    setAnnotationMetaCache(conversationId, cached);
+    setAnnotationMetaCache(cacheLookupKey, cached);
     return cached.data;
   }
 
@@ -349,7 +573,7 @@ function readAnnotationMeta(conversationId) {
         res.title = titleMatch[1];
       }
     }
-    setAnnotationMetaCache(conversationId, {
+    setAnnotationMetaCache(cacheLookupKey, {
       missing: false,
       checkedAt: Date.now(),
       key: cacheKey,
@@ -357,7 +581,7 @@ function readAnnotationMeta(conversationId) {
     });
   } catch (err) {
     if (err?.code === 'ENOENT' || err?.code === 'ENOTDIR') {
-      setAnnotationMetaCache(conversationId, {
+      setAnnotationMetaCache(cacheLookupKey, {
         missing: true,
         checkedAt: Date.now(),
         key: '',
@@ -394,15 +618,24 @@ function parseWorkspaceInfo(workspaceUrisRaw) {
       } catch {
         decoded = first.replace(/^file:\/\//i, '');
       }
-      if (/^\/[a-zA-Z]:/.test(decoded)) {
-        decoded = decoded.slice(1);
-      }
+    }
+    if (/^\/[a-zA-Z]:/.test(decoded)) {
+      decoded = decoded.slice(1);
     }
   }
-  decoded = decoded.replace(/\\/g, '/').replace(/\/+$/, '');
+  decoded = decoded.replace(/\\/g, '/');
+  if (!decoded) return { workspaceName: '', workspacePath: '' };
+  if (/^\/+$/.test(decoded)) {
+    decoded = '/';
+  } else if (/^[a-zA-Z]:\/*$/.test(decoded)) {
+    decoded = `${decoded.slice(0, 2)}/`;
+  } else {
+    decoded = decoded.replace(/\/+$/, '');
+  }
   const parts = decoded.split('/').filter(Boolean);
+  const isRoot = decoded === '/' || /^[a-zA-Z]:\/$/.test(decoded);
   return {
-    workspaceName: parts[parts.length - 1] || decoded,
+    workspaceName: isRoot ? decoded : (parts[parts.length - 1] || decoded),
     workspacePath: decoded
   };
 }
@@ -428,9 +661,107 @@ function parseJsonArgValue(raw) {
   }
 }
 
+function createInitialProgressState() {
+  return {
+    turnCount: 0,
+    turnStartedAt: 0,
+    lastStepAt: 0,
+    currentModel: '',
+    latestContextTokens: 0,
+    latestTool: '',
+    latestActivity: '',
+    focus: '',
+    latestSteps: null,
+    latestStepsAfterUser: null
+  };
+}
+
+function cloneProgressState(st) {
+  return {
+    ...st,
+    latestSteps: st.latestSteps ? st.latestSteps.map(s => ({ ...s })) : null,
+    latestStepsAfterUser: st.latestStepsAfterUser ? st.latestStepsAfterUser.map(s => ({ ...s })) : null
+  };
+}
+
+function processProgressLine(lineStr, state) {
+  const trimmed = lineStr.trim();
+  if (!trimmed) return true;
+  let obj;
+  try {
+    obj = JSON.parse(trimmed);
+  } catch {
+    return false;
+  }
+  if (!obj || typeof obj !== 'object') return false;
+
+  const ts = parseTimestampMs(obj.created_at);
+  if (ts > state.lastStepAt) state.lastStepAt = ts;
+  if (obj.model) state.currentModel = String(obj.model);
+
+  if (obj.type === 'USER_INPUT' || obj.source === 'USER_EXPLICIT') {
+    state.turnCount += 1;
+    if (ts) state.turnStartedAt = ts;
+    state.focus = '';
+    state.latestStepsAfterUser = null;
+    return true;
+  }
+
+  if (obj.type === 'PLANNER_RESPONSE') {
+    const inTok = Number(obj.input_tokens) || 0;
+    const cacheTok = Number(obj.cache_read_tokens) || 0;
+    if (inTok + cacheTok > 0) state.latestContextTokens = inTok + cacheTok;
+
+    if (Array.isArray(obj.tool_calls)) {
+      for (const tc of obj.tool_calls) {
+        const name = String(tc?.name || '');
+        if (!name) continue;
+        if (name === 'update_focus') {
+          const fVal = parseJsonArgValue(tc.args?.focus);
+          if (typeof fVal === 'string' && fVal.trim()) {
+            state.focus = fVal.trim();
+          }
+        } else if (name === 'update_steps') {
+          const sVal = parseJsonArgValue(tc.args?.steps);
+          if (Array.isArray(sVal)) {
+            const cleaned = sVal
+              .filter(item => item && typeof item.title === 'string')
+              .map(item => ({
+                title: item.title.trim(),
+                status: String(item.status || 'pending')
+              }));
+            if (cleaned.length > 0) {
+              state.latestSteps = cleaned;
+              state.latestStepsAfterUser = cleaned;
+            }
+          }
+        } else {
+          state.latestTool = name;
+          const summary = parseJsonArgValue(tc.args?.toolSummary)
+            || parseJsonArgValue(tc.args?.Path)
+            || parseJsonArgValue(tc.args?.Role)
+            || parseJsonArgValue(tc.args?.query);
+          if (typeof summary === 'string' && summary.trim()) {
+            state.latestActivity = `${name}: ${summary.trim().slice(0, 72)}`;
+          } else {
+            state.latestActivity = `调用工具 ${name}`;
+          }
+        }
+      }
+    }
+
+    if (typeof obj.content === 'string' && obj.content.trim() && (!Array.isArray(obj.tool_calls) || obj.tool_calls.length === 0)) {
+      const plain = obj.content.replace(/\s+/g, ' ').trim();
+      if (plain) state.latestActivity = plain.slice(0, 90);
+    }
+  }
+  return true;
+}
+
 /**
  * Extract live steps checklist, focus phrase, latest tool activity, and model/token stats
- * from a conversation's transcript.jsonl (tail-read + stat-cached).
+ * from a conversation's transcript.jsonl using an incremental byte-offset cache.
+ * Preserves accurate state across >512KB transcripts and multi-chunk single lines.
  * @param {string} conversationId
  * @returns {object}
  */
@@ -454,7 +785,7 @@ export function extractTaskProgress(conversationId) {
   };
   if (!conversationId || !/^[a-zA-Z0-9_-]+$/.test(conversationId)) return empty;
 
-  const transcriptPath = path.join(APP_DATA_DIR, 'brain', conversationId, '.system_generated', 'logs', 'transcript.jsonl');
+  const transcriptPath = path.join(getAppDataDir(), 'brain', conversationId, '.system_generated', 'logs', 'transcript.jsonl');
   if (!fs.existsSync(transcriptPath)) return empty;
 
   let st;
@@ -464,25 +795,83 @@ export function extractTaskProgress(conversationId) {
     return empty;
   }
   const cacheKey = `${st.mtimeMs}:${st.size}`;
-  const cached = transcriptProgressCache.get(conversationId);
+  const cached = transcriptProgressCache.get(transcriptPath);
   if (cached && cached.key === cacheKey) {
-    transcriptProgressCache.delete(conversationId);
-    transcriptProgressCache.set(conversationId, cached);
+    transcriptProgressCache.delete(transcriptPath);
+    transcriptProgressCache.set(transcriptPath, cached);
     return cached.data;
   }
 
-  let text = '';
+  const canResume = Boolean(
+    cached &&
+    cached.state &&
+    st.size >= cached.offset &&
+    (!cached.ino || !st.ino || cached.ino === st.ino)
+  );
+  const startOffset = canResume ? cached.offset : 0;
+  const state = canResume ? cloneProgressState(cached.state) : createInitialProgressState();
+  let lastCompleteOffset = startOffset;
+
   try {
-    if (st.size <= TRANSCRIPT_TAIL_BYTES) {
-      text = fs.readFileSync(transcriptPath, 'utf8');
-    } else {
+    if (st.size > startOffset) {
       const fd = fs.openSync(transcriptPath, 'r');
       try {
-        const buf = Buffer.alloc(TRANSCRIPT_TAIL_BYTES);
-        const bytesRead = fs.readSync(fd, buf, 0, TRANSCRIPT_TAIL_BYTES, st.size - TRANSCRIPT_TAIL_BYTES);
-        text = buf.subarray(0, bytesRead).toString('utf8');
-        const firstNl = text.indexOf('\n');
-        if (firstNl >= 0) text = text.slice(firstNl + 1);
+        const readBuf = Buffer.allocUnsafe(Math.min(TRANSCRIPT_CHUNK_BYTES, Math.max(1, st.size - startOffset)));
+        let pos = startOffset;
+        let lineChunks = [];
+        let lineBytes = 0;
+        let skipOversizedLine = false;
+
+        while (pos < st.size) {
+          const toRead = Math.min(readBuf.length, st.size - pos);
+          const bytesRead = fs.readSync(fd, readBuf, 0, toRead, pos);
+          if (bytesRead <= 0) break;
+
+          let sliceStart = 0;
+          for (let i = 0; i < bytesRead; i++) {
+            if (readBuf[i] === 0x0a) {
+              const part = readBuf.subarray(sliceStart, i);
+              if (!skipOversizedLine) {
+                let lineBuf;
+                if (lineChunks.length > 0) {
+                  lineChunks.push(Buffer.from(part));
+                  lineBuf = Buffer.concat(lineChunks);
+                } else {
+                  lineBuf = part;
+                }
+                if (lineBuf.length > 0) {
+                  processProgressLine(lineBuf.toString('utf8'), state);
+                }
+              }
+              lineChunks = [];
+              lineBytes = 0;
+              skipOversizedLine = false;
+              lastCompleteOffset = pos + i + 1;
+              sliceStart = i + 1;
+            }
+          }
+
+          if (sliceStart < bytesRead && !skipOversizedLine) {
+            const rem = readBuf.subarray(sliceStart, bytesRead);
+            if (lineBytes + rem.length > MAX_SINGLE_LINE_BYTES) {
+              lineChunks = [];
+              lineBytes = 0;
+              skipOversizedLine = true;
+            } else {
+              lineChunks.push(Buffer.from(rem));
+              lineBytes += rem.length;
+            }
+          }
+          pos += bytesRead;
+        }
+
+        // Handle final line without trailing '\n' if it is already valid complete JSON
+        if (lineChunks.length > 0 && !skipOversizedLine) {
+          const tailStr = Buffer.concat(lineChunks).toString('utf8');
+          if (processProgressLine(tailStr, state)) {
+            lastCompleteOffset = pos;
+          }
+        }
       } finally {
         fs.closeSync(fd);
       }
@@ -491,96 +880,8 @@ export function extractTaskProgress(conversationId) {
     return empty;
   }
 
-  const lines = text.split('\n').filter(Boolean);
-  let lastUserIdx = -1;
-  let turnCount = 0;
-  let turnStartedAt = 0;
-  let lastStepAt = 0;
-  let currentModel = '';
-  let latestContextTokens = 0;
-  let latestTool = '';
-  let latestActivity = '';
-  let focus = '';
-  let latestSteps = null;
-  let latestStepsAfterUser = null;
-
-  const parsedEntries = [];
-  for (const line of lines) {
-    try {
-      const obj = JSON.parse(line);
-      parsedEntries.push(obj);
-      if (obj.type === 'USER_INPUT' || obj.source === 'USER_EXPLICIT') {
-        lastUserIdx = parsedEntries.length - 1;
-        turnCount++;
-        const ts = parseTimestampMs(obj.created_at);
-        if (ts) turnStartedAt = ts;
-      }
-    } catch {
-      // Skip partial/malformed line
-    }
-  }
-
-  for (let i = 0; i < parsedEntries.length; i++) {
-    const obj = parsedEntries[i];
-    const inCurrentTurn = i >= Math.max(0, lastUserIdx);
-    const ts = parseTimestampMs(obj.created_at);
-    if (ts > lastStepAt) lastStepAt = ts;
-
-    if (obj.model) currentModel = String(obj.model);
-    if (obj.type === 'PLANNER_RESPONSE') {
-      const inTok = Number(obj.input_tokens) || 0;
-      const cacheTok = Number(obj.cache_read_tokens) || 0;
-      if (inTok + cacheTok > 0) latestContextTokens = inTok + cacheTok;
-
-      if (Array.isArray(obj.tool_calls)) {
-        for (const tc of obj.tool_calls) {
-          const name = String(tc?.name || '');
-          if (!name) continue;
-          if (name === 'update_focus') {
-            if (inCurrentTurn) {
-              const fVal = parseJsonArgValue(tc.args?.focus);
-              if (typeof fVal === 'string' && fVal.trim()) {
-                focus = fVal.trim();
-              }
-            }
-          } else if (name === 'update_steps') {
-            const sVal = parseJsonArgValue(tc.args?.steps);
-            if (Array.isArray(sVal)) {
-              const cleaned = sVal
-                .filter(item => item && typeof item.title === 'string')
-                .map(item => ({
-                  title: item.title.trim(),
-                  status: String(item.status || 'pending')
-                }));
-              if (cleaned.length > 0) {
-                latestSteps = cleaned;
-                if (inCurrentTurn) latestStepsAfterUser = cleaned;
-              }
-            }
-          } else {
-            latestTool = name;
-            const summary = parseJsonArgValue(tc.args?.toolSummary)
-              || parseJsonArgValue(tc.args?.Path)
-              || parseJsonArgValue(tc.args?.Role)
-              || parseJsonArgValue(tc.args?.query);
-            if (typeof summary === 'string' && summary.trim()) {
-              latestActivity = `${name}: ${summary.trim().slice(0, 72)}`;
-            } else {
-              latestActivity = `调用工具 ${name}`;
-            }
-          }
-        }
-      }
-
-      if (typeof obj.content === 'string' && obj.content.trim() && (!Array.isArray(obj.tool_calls) || obj.tool_calls.length === 0)) {
-        const plain = obj.content.replace(/\s+/g, ' ').trim();
-        if (plain) latestActivity = plain.slice(0, 90);
-      }
-    }
-  }
-
-  const activeSteps = latestStepsAfterUser
-    || (latestSteps && latestSteps.some(s => s.status === 'in_progress' || s.status === 'pending') ? latestSteps : []);
+  const activeSteps = state.latestStepsAfterUser
+    || (state.latestSteps && state.latestSteps.some(s => s.status === 'in_progress' || s.status === 'pending') ? state.latestSteps : []);
   const stepsTotal = activeSteps.length;
   const stepsDone = activeSteps.filter(s => s.status === 'done' || s.status === 'skipped').length;
   const stepsInProgress = activeSteps.filter(s => s.status === 'in_progress').length;
@@ -589,24 +890,30 @@ export function extractTaskProgress(conversationId) {
 
   const data = {
     hasTranscript: true,
-    focus,
+    focus: state.focus,
     steps: activeSteps,
     stepsDone,
     stepsTotal,
     stepsInProgress,
     stepsFailed,
     progressPercent,
-    currentModel,
-    latestTool,
-    latestActivity: focus || latestActivity,
-    turnCount,
-    latestContextTokens,
-    turnStartedAt,
-    lastStepAt
+    currentModel: state.currentModel,
+    latestTool: state.latestTool,
+    latestActivity: state.focus || state.latestActivity,
+    turnCount: state.turnCount,
+    latestContextTokens: state.latestContextTokens,
+    turnStartedAt: state.turnStartedAt,
+    lastStepAt: state.lastStepAt
   };
 
-  transcriptProgressCache.delete(conversationId);
-  transcriptProgressCache.set(conversationId, { key: cacheKey, data });
+  transcriptProgressCache.delete(transcriptPath);
+  transcriptProgressCache.set(transcriptPath, {
+    key: cacheKey,
+    ino: st.ino || 0,
+    offset: lastCompleteOffset,
+    state,
+    data
+  });
   if (transcriptProgressCache.size > 120) {
     const firstKey = transcriptProgressCache.keys().next().value;
     transcriptProgressCache.delete(firstKey);
@@ -619,23 +926,34 @@ export function extractTaskProgress(conversationId) {
  * @param {{ sessionLimit?: number }} [options]
  */
 export async function getTaskMonitorData({ sessionLimit = 60 } = {}) {
-  const apiConversations = await fetchConversationsViaApi({ pageSize: 40 });
-  const summaryData = readConversationSummaries(Math.max(sessionLimit, 120));
+  const requestedLimit = Math.max(1, Math.min(200, Number(sessionLimit) || 60));
+  const apiPageSize = Math.max(60, requestedLimit);
+  const apiConversations = await fetchConversationsViaApi({ pageSize: apiPageSize });
+  const summaryData = readConversationSummaries(Math.max(requestedLimit, 120));
 
   const dismissedMap = readDismissedMap();
   const nowMs = Date.now();
   const mergedMap = new Map();
+  const skippedApiIds = new Set();
 
   if (Array.isArray(apiConversations)) {
     for (const c of apiConversations) {
       if (!c?.id) continue;
-      if (c.annotations?.archived) continue;
-      if (c.metadata?.parentConversationId) continue;
+      if (c.annotations?.archived || c.metadata?.parentConversationId) {
+        skippedApiIds.add(c.id);
+        continue;
+      }
 
       const sum = summaryData.byId.get(c.id);
-      if (Number(sum?.nesting_depth) > 0) continue;
+      if (Number(sum?.nesting_depth) > 0) {
+        skippedApiIds.add(c.id);
+        continue;
+      }
       const ann = readAnnotationMeta(c.id);
-      if (ann.archived) continue;
+      if (ann.archived) {
+        skippedApiIds.add(c.id);
+        continue;
+      }
 
       const updateTimeMs = Math.max(
         parseTimestampMs(c.state?.updateTime),
@@ -643,10 +961,13 @@ export async function getTaskMonitorData({ sessionLimit = 60 } = {}) {
       );
       const createTimeMs = parseTimestampMs(c.metadata?.createTime);
       const runState = String(c.state?.runState || 'RUN_STATE_IDLE');
-      const isRunning = runState === 'RUN_STATE_RUNNING'
+      const isKilled = Number(sum?.killed) === 1;
+      const isRunning = !isKilled && (
+        runState === 'RUN_STATE_RUNNING'
         || runState === 'RUN_STATE_CANCELLING'
         || sum?.status === 'CASCADE_RUN_STATUS_RUNNING'
-        || Number(sum?.not_fully_idle) === 1;
+        || Number(sum?.not_fully_idle) === 1
+      );
       const ws = parseWorkspaceInfo(sum?.workspace_uris);
       const sub = summaryData.subagentCounts.get(c.id) || { total: 0, running: 0 };
       const realTitle = c.annotations?.title || ann.title || sum?.title || '';
@@ -662,6 +983,7 @@ export async function getTaskMonitorData({ sessionLimit = 60 } = {}) {
         pinned: Boolean(c.annotations?.pinned || ann.pinned),
         runState,
         isRunning,
+        isKilled,
         stepCount: Number(sum?.step_count) || 0,
         updateTimeMs,
         createTimeMs,
@@ -673,24 +995,26 @@ export async function getTaskMonitorData({ sessionLimit = 60 } = {}) {
     }
   }
 
-  // Only fall back to conversation_summaries.db when ListConversations API is unavailable
-  if (!Array.isArray(apiConversations)) {
+  // Fall back / supplement from conversation_summaries.db when API is unavailable or returned fewer than sessionLimit
+  if (!Array.isArray(apiConversations) || mergedMap.size < requestedLimit) {
     for (const sum of summaryData.recentRows) {
-      if (!sum?.conversation_id || mergedMap.has(sum.conversation_id)) continue;
+      if (!sum?.conversation_id || mergedMap.has(sum.conversation_id) || skippedApiIds.has(sum.conversation_id)) continue;
+      if (String(sum.parent_conversation_id || '').trim()) continue;
       if (Number(sum.nesting_depth) > 0) continue;
       const ann = readAnnotationMeta(sum.conversation_id);
       if (ann.archived) continue;
-      const resolvedTitle = ann.title || sum.title || '';
-      if (!resolvedTitle) continue;
       const updateTimeMs = parseTimestampMs(sum.last_modified_time);
-      const isRunning = sum.status === 'CASCADE_RUN_STATUS_RUNNING' || Number(sum.not_fully_idle) === 1;
+      const isKilled = Number(sum.killed) === 1;
+      const isRunning = !isKilled && (sum.status === 'CASCADE_RUN_STATUS_RUNNING' || Number(sum.not_fully_idle) === 1);
+      const resolvedTitle = ann.title || sum.title || '';
+      if (!resolvedTitle && !isRunning) continue;
       const ws = parseWorkspaceInfo(sum.workspace_uris);
       const sub = summaryData.subagentCounts.get(sum.conversation_id) || { total: 0, running: 0 };
 
       mergedMap.set(sum.conversation_id, {
         id: sum.conversation_id,
-        title: resolvedTitle,
-        hasRealTitle: true,
+        title: resolvedTitle || (sum.preview ? String(sum.preview).slice(0, 64) : '进行中任务'),
+        hasRealTitle: Boolean(resolvedTitle),
         summary: String(sum.preview || '').slice(0, 140),
         projectId: sum.project_id || '',
         workspaceName: ws.workspaceName,
@@ -698,6 +1022,7 @@ export async function getTaskMonitorData({ sessionLimit = 60 } = {}) {
         pinned: ann.pinned,
         runState: isRunning ? 'RUN_STATE_RUNNING' : 'RUN_STATE_IDLE',
         isRunning,
+        isKilled,
         stepCount: Number(sum.step_count) || 0,
         updateTimeMs,
         createTimeMs: 0,
@@ -713,6 +1038,14 @@ export async function getTaskMonitorData({ sessionLimit = 60 } = {}) {
 
   const costMap = getCachedSessionCostMap();
   const resolveTaskCost = (convId) => {
+    const cached = costMap.get(convId) || null;
+    if (cached) {
+      return {
+        estimatedCost: cached.total,
+        estimatedCostFormatted: cached.formatted,
+        costDetail: null
+      };
+    }
     const perf = analyzeSessionPerformance(convId);
     if (perf && perf.cost && perf.cost.total > 0) {
       return {
@@ -721,10 +1054,9 @@ export async function getTaskMonitorData({ sessionLimit = 60 } = {}) {
         costDetail: perf.cost
       };
     }
-    const cached = costMap.get(convId) || null;
     return {
-      estimatedCost: cached ? cached.total : null,
-      estimatedCostFormatted: cached ? cached.formatted : '',
+      estimatedCost: null,
+      estimatedCostFormatted: '',
       costDetail: null
     };
   };
@@ -767,7 +1099,7 @@ export async function getTaskMonitorData({ sessionLimit = 60 } = {}) {
   }
 
   const unreadSet = new Set(unread.map(u => u.id));
-  const sessions = allItems.slice(0, sessionLimit).map(item => {
+  const sessions = allItems.slice(0, requestedLimit).map(item => {
     const costInfo = costMap.get(item.id) || null;
     return {
       id: item.id,
@@ -809,14 +1141,17 @@ export function invalidateKnownWorkspacesCache() {
   knownWorkspacesCache = null;
 }
 
-const INTERNAL_WORKTREE_PREFIXES = [
-  path.resolve(APP_DATA_DIR, 'worktrees'),
-  path.resolve(APP_DATA_DIR, 'brain')
-].map(p => (process.platform === 'win32' ? p.toLowerCase() : p).replace(/\\/g, '/').replace(/\/+$/, ''));
+function getInternalWorktreePrefixes() {
+  const appDataDir = getAppDataDir();
+  return [
+    path.resolve(appDataDir, 'worktrees'),
+    path.resolve(appDataDir, 'brain')
+  ].map(p => (process.platform === 'win32' ? p.toLowerCase() : p).replace(/\\/g, '/').replace(/\/+$/, ''));
+}
 
 function isInternalWorkspacePath(resolvedPath) {
   const norm = (process.platform === 'win32' ? resolvedPath.toLowerCase() : resolvedPath).replace(/\\/g, '/').replace(/\/+$/, '');
-  for (const prefix of INTERNAL_WORKTREE_PREFIXES) {
+  for (const prefix of getInternalWorktreePrefixes()) {
     if (norm === prefix || norm.startsWith(`${prefix}/`)) return true;
   }
   if (/\/\.gemini\/antigravity\/(worktrees|brain)(\/|$)/i.test(norm)) return true;
@@ -835,9 +1170,11 @@ export function listKnownWorkspaces(limit = 16) {
   const requestedLimit = Number.isFinite(parsedLimit) ? Math.max(0, Math.floor(parsedLimit)) : 16;
   if (requestedLimit === 0) return [];
 
+  const appDataDir = getAppDataDir();
   const now = Date.now();
   if (
     knownWorkspacesCache &&
+    knownWorkspacesAppDataDir === appDataDir &&
     (now - knownWorkspacesCache.fetchedAt) < KNOWN_WORKSPACES_CACHE_TTL_MS &&
     (knownWorkspacesCache.capacity >= requestedLimit || knownWorkspacesCache.exhausted)
   ) {
@@ -850,7 +1187,7 @@ export function listKnownWorkspaces(limit = 16) {
   const seenProjectIds = new Set();
   if (!DatabaseSync) return results;
 
-  const dbPath = path.join(APP_DATA_DIR, 'conversation_summaries.db');
+  const dbPath = path.join(appDataDir, 'conversation_summaries.db');
   if (!fs.existsSync(dbPath)) return results;
 
   let db = null;
@@ -937,6 +1274,7 @@ export function listKnownWorkspaces(limit = 16) {
   }
 
   if (readSucceeded) {
+    knownWorkspacesAppDataDir = appDataDir;
     knownWorkspacesCache = {
       fetchedAt: Date.now(),
       capacity: fetchLimit,
@@ -973,7 +1311,7 @@ export async function getConversationTelemetryByIds(ids = []) {
   const dbById = new Map();
   const childRunningByParent = new Map();
   if (DatabaseSync) {
-    const dbPath = path.join(APP_DATA_DIR, 'conversation_summaries.db');
+    const dbPath = path.join(getAppDataDir(), 'conversation_summaries.db');
     if (fs.existsSync(dbPath)) {
       let db = null;
       try {
@@ -996,7 +1334,7 @@ export async function getConversationTelemetryByIds(ids = []) {
           dbById.set(r.conversation_id, r);
         }
         const childRows = db.prepare(`
-          SELECT parent_conversation_id, status, not_fully_idle
+          SELECT parent_conversation_id, status, not_fully_idle, killed
           FROM conversation_summaries
           WHERE parent_conversation_id IN (${placeholders})
         `).all(...cleanIds);
@@ -1004,7 +1342,7 @@ export async function getConversationTelemetryByIds(ids = []) {
           const p = String(cr.parent_conversation_id || '');
           const cur = childRunningByParent.get(p) || { total: 0, running: 0 };
           cur.total += 1;
-          if (cr.status === 'CASCADE_RUN_STATUS_RUNNING' || Number(cr.not_fully_idle) === 1) {
+          if (Number(cr.killed) !== 1 && (cr.status === 'CASCADE_RUN_STATUS_RUNNING' || Number(cr.not_fully_idle) === 1)) {
             cur.running += 1;
           }
           childRunningByParent.set(p, cur);
@@ -1045,16 +1383,16 @@ export async function getConversationTelemetryByIds(ids = []) {
     let estimatedCost = null;
     let estimatedCostFormatted = '';
     let costDetail = null;
-    const perf = analyzeSessionPerformance(id);
-    if (perf?.cost?.total > 0) {
-      estimatedCost = perf.cost.total;
-      estimatedCostFormatted = perf.cost.formatted;
-      costDetail = perf.cost;
+    const cached = costMap.get(id);
+    if (cached) {
+      estimatedCost = cached.total;
+      estimatedCostFormatted = cached.formatted;
     } else {
-      const cached = costMap.get(id);
-      if (cached) {
-        estimatedCost = cached.total;
-        estimatedCostFormatted = cached.formatted;
+      const perf = analyzeSessionPerformance(id);
+      if (perf?.cost?.total > 0) {
+        estimatedCost = perf.cost.total;
+        estimatedCostFormatted = perf.cost.formatted;
+        costDetail = perf.cost;
       }
     }
 
@@ -1089,6 +1427,10 @@ function formatLocalDateKey(date) {
 const HEATMAP_CACHE_TTL_MS = 20000;
 let cachedHeatmapEntry = null;
 const inFlightHeatmapMap = new Map();
+let heatmapSeq = 0;
+let committedHeatmapSeq = 0;
+let latestForceGen = 0;
+let committedForceGen = 0;
 
 function buildHeatmapDayKey(date = new Date()) {
   const y = date.getFullYear();
@@ -1104,10 +1446,12 @@ function buildHeatmapDayKey(date = new Date()) {
 export async function getActivityHeatmapAsync({ days = 365, force = false } = {}) {
   const spanDays = Math.max(30, Math.min(365, Number(days) || 365));
   const nowDayKey = buildHeatmapDayKey();
+  const appDataDir = getAppDataDir();
 
   if (
     !force &&
     cachedHeatmapEntry &&
+    cachedHeatmapEntry.appDataDir === appDataDir &&
     cachedHeatmapEntry.spanDays === spanDays &&
     cachedHeatmapEntry.dayKey === nowDayKey &&
     Date.now() - cachedHeatmapEntry.cachedAt < HEATMAP_CACHE_TTL_MS
@@ -1115,9 +1459,13 @@ export async function getActivityHeatmapAsync({ days = 365, force = false } = {}
     return cachedHeatmapEntry.data;
   }
 
-  if (!force && inFlightHeatmapMap.has(spanDays)) {
-    return inFlightHeatmapMap.get(spanDays);
+  const inFlightKey = `${appDataDir}|${spanDays}`;
+  if (!force && inFlightHeatmapMap.has(inFlightKey)) {
+    return inFlightHeatmapMap.get(inFlightKey);
   }
+
+  const mySeq = ++heatmapSeq;
+  const myForceGen = force ? ++latestForceGen : latestForceGen;
 
   const computePromise = (async () => {
     const raw = await runNativeStatsScanAsync({ force, includeOlderHistory: true });
@@ -1126,9 +1474,12 @@ export async function getActivityHeatmapAsync({ days = 365, force = false } = {}
     if (
       !force &&
       cachedHeatmapEntry &&
+      cachedHeatmapEntry.appDataDir === appDataDir &&
       cachedHeatmapEntry.spanDays === spanDays &&
       cachedHeatmapEntry.dayKey === computeDayKey &&
-      cachedHeatmapEntry.rawRef === raw
+      cachedHeatmapEntry.rawRef === raw &&
+      myForceGen === latestForceGen &&
+      latestForceGen === committedForceGen
     ) {
       cachedHeatmapEntry.cachedAt = Date.now();
       return cachedHeatmapEntry.data;
@@ -1361,25 +1712,34 @@ export async function getActivityHeatmapAsync({ days = 365, force = false } = {}
       }
     };
 
-    cachedHeatmapEntry = {
-      spanDays,
-      dayKey: computeDayKey,
-      cachedAt: Date.now(),
-      rawRef: raw,
-      data: result
-    };
+    const shouldCommitCache = force
+      ? myForceGen >= committedForceGen
+      : (myForceGen === latestForceGen && latestForceGen === committedForceGen && mySeq >= committedHeatmapSeq);
+
+    if (shouldCommitCache) {
+      if (force) committedForceGen = myForceGen;
+      committedHeatmapSeq = Math.max(committedHeatmapSeq, mySeq);
+      cachedHeatmapEntry = {
+        appDataDir,
+        spanDays,
+        dayKey: computeDayKey,
+        cachedAt: Date.now(),
+        rawRef: raw,
+        data: result
+      };
+    }
 
     return result;
   })();
 
   if (!force) {
-    inFlightHeatmapMap.set(spanDays, computePromise);
+    inFlightHeatmapMap.set(inFlightKey, computePromise);
   }
   try {
     return await computePromise;
   } finally {
-    if (inFlightHeatmapMap.get(spanDays) === computePromise) {
-      inFlightHeatmapMap.delete(spanDays);
+    if (inFlightHeatmapMap.get(inFlightKey) === computePromise) {
+      inFlightHeatmapMap.delete(inFlightKey);
     }
   }
 }

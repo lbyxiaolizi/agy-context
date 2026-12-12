@@ -8,9 +8,23 @@ import path from 'node:path';
 import os from 'node:os';
 import http from 'node:http';
 
+const MAX_RESPONSE_BYTES = 16 * 1024 * 1024;
+
 function getPluginDataDir() {
+  if (process.env.AGY_CONTEXT_PLUGIN_DATA_DIR) {
+    return path.resolve(process.env.AGY_CONTEXT_PLUGIN_DATA_DIR);
+  }
   const appDataDir = process.env.ANTIGRAVITY_APP_DATA_DIR || path.join(os.homedir(), '.gemini', 'antigravity');
   return path.join(appDataDir, 'plugin_data', 'agy-context');
+}
+
+function ensurePrivateDir(dir) {
+  if (!fs.existsSync(dir)) {
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  }
+  if (process.platform !== 'win32') {
+    try { fs.chmodSync(dir, 0o700); } catch {}
+  }
 }
 
 export function getSidecarRuntimePath() {
@@ -24,13 +38,11 @@ export function getPendingMcpRefreshPath() {
 export function markPendingMcpRefresh() {
   const flagPath = getPendingMcpRefreshPath();
   const dir = path.dirname(flagPath);
-  if (!fs.existsSync(dir)) {
-    fs.mkdirSync(dir, { recursive: true });
-    if (process.platform !== 'win32') {
-      try { fs.chmodSync(dir, 0o700); } catch {}
-    }
-  }
+  ensurePrivateDir(dir);
   fs.writeFileSync(flagPath, `${new Date().toISOString()}\n`, { encoding: 'utf8', mode: 0o600 });
+  if (process.platform !== 'win32') {
+    try { fs.chmodSync(flagPath, 0o600); } catch {}
+  }
   return flagPath;
 }
 
@@ -56,12 +68,7 @@ export function clearPendingMcpRefresh() {
 export function writeSidecarRuntime({ port, host = '127.0.0.1', token = '' }) {
   const runtimePath = getSidecarRuntimePath();
   const dir = path.dirname(runtimePath);
-  if (!fs.existsSync(dir)) {
-    fs.mkdirSync(dir, { recursive: true });
-    if (process.platform !== 'win32') {
-      try { fs.chmodSync(dir, 0o700); } catch {}
-    }
-  }
+  ensurePrivateDir(dir);
 
   const nowIso = new Date().toISOString();
   const payload = {
@@ -137,20 +144,56 @@ export function readSidecarRuntime() {
   }
 }
 
-export function callSidecarApi(apiPath, { method = 'GET', body = null, timeoutMs = 4500 } = {}) {
+export function callSidecarApiDetailed(apiPath, opts = {}) {
+  const {
+    method = 'GET',
+    body = null,
+    timeoutMs = 4500,
+    headers: extraHeaders = {}
+  } = opts || {};
+
   const rt = readSidecarRuntime();
-  if (!rt) return Promise.resolve(null);
+  if (!rt) {
+    return Promise.resolve({
+      ok: false,
+      status: 0,
+      data: null,
+      error: 'Sidecar runtime not available',
+      networkError: true
+    });
+  }
 
   return new Promise((resolve) => {
+    let settled = false;
+    const finish = (result) => {
+      if (!settled) {
+        settled = true;
+        resolve(result);
+      }
+    };
+
     const reqMethod = String(method || 'GET').toUpperCase();
-    const payloadStr = body !== null && body !== undefined ? JSON.stringify(body) : null;
+    const hasBody = body !== null && body !== undefined;
+    const payloadStr = hasBody ? JSON.stringify(body) : null;
     const headers = {};
-    if (rt.token) {
+    if (extraHeaders && typeof extraHeaders === 'object') {
+      for (const [k, v] of Object.entries(extraHeaders)) {
+        if (v !== undefined && v !== null) {
+          headers[k] = String(v);
+        }
+      }
+    }
+    const hasHeader = (name) => Object.keys(headers).some((k) => k.toLowerCase() === name.toLowerCase());
+    if (rt.token && !hasHeader('x-sidecar-token')) {
       headers['X-Sidecar-Token'] = rt.token;
     }
-    if (payloadStr !== null) {
+    if ((reqMethod === 'POST' || hasBody) && !hasHeader('content-type')) {
       headers['Content-Type'] = 'application/json';
+    }
+    if (payloadStr !== null) {
       headers['Content-Length'] = String(Buffer.byteLength(payloadStr, 'utf8'));
+    } else if (reqMethod === 'POST' && !hasHeader('content-length')) {
+      headers['Content-Length'] = '0';
     }
 
     const req = http.request({
@@ -161,30 +204,123 @@ export function callSidecarApi(apiPath, { method = 'GET', body = null, timeoutMs
       timeout: timeoutMs,
       headers
     }, (res) => {
+      const status = Number(res.statusCode) || 0;
       const chunks = [];
-      res.on('data', (chunk) => chunks.push(chunk));
-      res.on('end', () => {
-        if (!res.statusCode || res.statusCode < 200 || res.statusCode >= 300) {
-          resolve(null);
+      let totalBytes = 0;
+
+      res.on('data', (chunk) => {
+        totalBytes += chunk.length;
+        if (totalBytes > MAX_RESPONSE_BYTES) {
+          req.destroy();
+          finish({
+            ok: false,
+            status,
+            data: null,
+            error: 'Sidecar response exceeded 16 MB limit',
+            networkError: false
+          });
           return;
         }
-        try {
-          const text = Buffer.concat(chunks).toString('utf8');
-          resolve(text ? JSON.parse(text) : {});
-        } catch {
-          resolve(null);
+        chunks.push(chunk);
+      });
+
+      res.on('error', (err) => {
+        finish({
+          ok: false,
+          status,
+          data: null,
+          error: err?.message || 'Sidecar response stream error',
+          networkError: true
+        });
+      });
+
+      res.on('close', () => {
+        if (!settled && !res.complete) {
+          finish({
+            ok: false,
+            status,
+            data: null,
+            error: 'Sidecar response connection closed prematurely',
+            networkError: true
+          });
         }
+      });
+
+      res.on('end', () => {
+        const text = Buffer.concat(chunks).toString('utf8');
+        let parsed = {};
+        let parseErr = null;
+        if (text) {
+          try {
+            parsed = JSON.parse(text);
+          } catch (err) {
+            parseErr = err;
+            parsed = null;
+          }
+        }
+
+        if (status < 200 || status >= 300) {
+          const errMsg = (parsed && typeof parsed === 'object' && (parsed.error || parsed.message))
+            ? String(parsed.error || parsed.message)
+            : (text ? text.slice(0, 300) : `HTTP ${status}`);
+          finish({
+            ok: false,
+            status,
+            data: parsed,
+            error: errMsg,
+            networkError: false
+          });
+          return;
+        }
+
+        if (parseErr) {
+          finish({
+            ok: false,
+            status,
+            data: null,
+            error: `Invalid JSON response: ${parseErr.message}`,
+            networkError: false
+          });
+          return;
+        }
+
+        finish({
+          ok: true,
+          status,
+          data: parsed,
+          error: null,
+          networkError: false
+        });
       });
     });
 
-    req.on('error', () => resolve(null));
+    req.on('error', (err) => {
+      finish({
+        ok: false,
+        status: 0,
+        data: null,
+        error: err?.message || 'Sidecar request failed',
+        networkError: true
+      });
+    });
     req.on('timeout', () => {
       req.destroy();
-      resolve(null);
+      finish({
+        ok: false,
+        status: 0,
+        data: null,
+        error: `Sidecar request timeout after ${timeoutMs}ms`,
+        networkError: true
+      });
     });
     if (payloadStr !== null) {
       req.write(payloadStr);
     }
     req.end();
   });
+}
+
+export async function callSidecarApi(apiPath, opts = {}) {
+  const res = await callSidecarApiDetailed(apiPath, opts);
+  return res.ok ? res.data : null;
 }

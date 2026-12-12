@@ -12,6 +12,7 @@ import cp from 'node:child_process';
 import http from 'node:http';
 import https from 'node:https';
 import crypto from 'node:crypto';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { getLanguageServerAuth } from './context-analyzer.mjs';
 
 const DEFAULT_CRED_SERVICE = 'gemini';
@@ -30,11 +31,193 @@ let lastCredCaptureEmail = '';
 let isBackgroundCapturing = false;
 const knownWeeklyResetByAccount = new Map();
 const vaultLocks = new Map();
+const vaultLockStorage = new AsyncLocalStorage();
+const activeAsyncVaultKeys = new Set();
+const activeSyncVaultKeys = new Set();
+const SYNC_SLEEP_ARR = new Int32Array(new SharedArrayBuffer(4));
+
+function syncSleepMs(ms) {
+  Atomics.wait(SYNC_SLEEP_ARR, 0, 0, Math.max(1, ms));
+}
+
+function getVaultLockKey(vaultDir = null) {
+  const resolved = path.resolve(getVaultDir(vaultDir));
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+function getVaultLockPath(vaultDir = null) {
+  return path.join(getVaultDir(vaultDir), '.vault.lock');
+}
+
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === 'EPERM';
+  }
+}
+
+function getLockConfig() {
+  const timeoutEnv = Number(process.env.AGY_CONTEXT_VAULT_LOCK_TIMEOUT_MS);
+  const staleEnv = Number(process.env.AGY_CONTEXT_VAULT_LOCK_STALE_MS);
+  return {
+    timeoutMs: Number.isFinite(timeoutEnv) && timeoutEnv > 0 ? timeoutEnv : 10000,
+    staleMs: Number.isFinite(staleEnv) && staleEnv > 0 ? staleEnv : 15000
+  };
+}
+
+function tryAcquireLockOnce(lockPath, nonce) {
+  const payload = JSON.stringify({ pid: process.pid, createdAt: Date.now(), nonce });
+  const fd = fs.openSync(lockPath, 'wx', 0o600);
+  try {
+    fs.writeSync(fd, payload, 0, 'utf8');
+  } finally {
+    fs.closeSync(fd);
+  }
+  if (process.platform !== 'win32') {
+    try { fs.chmodSync(lockPath, 0o600); } catch {}
+  }
+}
+
+function inspectStaleLock(lockPath, staleMs) {
+  try {
+    const raw = fs.readFileSync(lockPath, 'utf8');
+    const st = fs.statSync(lockPath);
+    let parsed = null;
+    try { parsed = JSON.parse(raw); } catch {}
+    const pid = Number(parsed?.pid);
+    const createdAt = Number(parsed?.createdAt) || st.mtimeMs || 0;
+    const ageMs = Date.now() - createdAt;
+    const deadPid = Number.isInteger(pid) && pid > 0 && pid !== process.pid && !isPidAlive(pid);
+    if (deadPid || ageMs >= staleMs) {
+      return { stale: true, raw };
+    }
+    return { stale: false, raw };
+  } catch (err) {
+    if (err?.code === 'ENOENT') return { stale: true, raw: null };
+    return { stale: false, raw: null };
+  }
+}
+
+function releaseLockFile(lockPath, nonce) {
+  try {
+    const cur = fs.readFileSync(lockPath, 'utf8');
+    if (cur.includes(nonce)) {
+      fs.unlinkSync(lockPath);
+    }
+  } catch {}
+}
+
+function acquireVaultLockSync(vaultDir) {
+  ensureVaultDir(vaultDir);
+  const lockPath = getVaultLockPath(vaultDir);
+  const { timeoutMs, staleMs } = getLockConfig();
+  const nonce = crypto.randomBytes(8).toString('hex');
+  const deadline = Date.now() + timeoutMs;
+
+  while (true) {
+    try {
+      tryAcquireLockOnce(lockPath, nonce);
+      return { lockPath, nonce };
+    } catch (err) {
+      if (err?.code !== 'EEXIST') throw err;
+      const info = inspectStaleLock(lockPath, staleMs);
+      if (info.stale) {
+        if (info.raw !== null) {
+          syncSleepMs(5);
+          try {
+            if (fs.readFileSync(lockPath, 'utf8') === info.raw) {
+              fs.unlinkSync(lockPath);
+            }
+          } catch {}
+        }
+        continue;
+      }
+      if (Date.now() >= deadline) {
+        throw new Error('获取凭据库文件锁超时 (.vault.lock)');
+      }
+      syncSleepMs(15);
+    }
+  }
+}
+
+async function acquireVaultLockAsync(vaultDir) {
+  ensureVaultDir(vaultDir);
+  const lockPath = getVaultLockPath(vaultDir);
+  const { timeoutMs, staleMs } = getLockConfig();
+  const nonce = crypto.randomBytes(8).toString('hex');
+  const deadline = Date.now() + timeoutMs;
+
+  while (true) {
+    try {
+      tryAcquireLockOnce(lockPath, nonce);
+      return { lockPath, nonce };
+    } catch (err) {
+      if (err?.code !== 'EEXIST') throw err;
+      const info = inspectStaleLock(lockPath, staleMs);
+      if (info.stale) {
+        if (info.raw !== null) {
+          await new Promise(r => setTimeout(r, 5));
+          try {
+            if (fs.readFileSync(lockPath, 'utf8') === info.raw) {
+              fs.unlinkSync(lockPath);
+            }
+          } catch {}
+        }
+        continue;
+      }
+      if (Date.now() >= deadline) {
+        throw new Error('获取凭据库文件锁超时 (.vault.lock)');
+      }
+      await new Promise(r => setTimeout(r, 15));
+    }
+  }
+}
+
+function withVaultLockSync(vaultDir, fn, { readOnly = false } = {}) {
+  const key = getVaultLockKey(vaultDir);
+  const store = vaultLockStorage.getStore();
+  if ((store && store.has(key)) || activeSyncVaultKeys.has(key)) {
+    return fn();
+  }
+  if (activeAsyncVaultKeys.has(key)) {
+    if (readOnly) {
+      return fn();
+    }
+    throw new Error('Cannot acquire synchronous vault lock while async vault operation is active');
+  }
+  const handle = acquireVaultLockSync(vaultDir);
+  activeSyncVaultKeys.add(key);
+  try {
+    return fn();
+  } finally {
+    activeSyncVaultKeys.delete(key);
+    releaseLockFile(handle.lockPath, handle.nonce);
+  }
+}
 
 function withVaultLock(vaultDir, fn) {
-  const key = path.resolve(getVaultDir(vaultDir));
+  const key = getVaultLockKey(vaultDir);
+  const store = vaultLockStorage.getStore();
+  if (store && store.has(key)) {
+    return Promise.resolve().then(() => fn());
+  }
+
   const prev = vaultLocks.get(key) || Promise.resolve();
-  const run = prev.catch(() => {}).then(() => fn());
+  const run = prev.catch(() => {}).then(async () => {
+    const handle = await acquireVaultLockAsync(vaultDir);
+    activeAsyncVaultKeys.add(key);
+    const nextStore = new Set(store || []);
+    nextStore.add(key);
+    try {
+      return await vaultLockStorage.run(nextStore, () => fn());
+    } finally {
+      activeAsyncVaultKeys.delete(key);
+      releaseLockFile(handle.lockPath, handle.nonce);
+    }
+  });
   const tail = run.catch(() => {});
   vaultLocks.set(key, tail);
   return run.finally(() => {
@@ -48,13 +231,22 @@ function getWindowsPowerShellExe() {
   return path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
 }
 
+function getDefaultVaultDir() {
+  return path.join(os.homedir(), '.gemini', 'antigravity', 'plugin_data', 'agy-context');
+}
+
 /**
  * Returns the persistent plugin data directory for agy-context.
  * @param {string|null} [vaultDir]
  * @returns {string}
  */
 export function getVaultDir(vaultDir = null) {
-  return vaultDir || path.join(os.homedir(), '.gemini', 'antigravity', 'plugin_data', 'agy-context');
+  if (vaultDir) return vaultDir;
+  if (process.env.AGY_CONTEXT_PLUGIN_DATA_DIR) {
+    return path.resolve(process.env.AGY_CONTEXT_PLUGIN_DATA_DIR);
+  }
+  const appDataDir = process.env.ANTIGRAVITY_APP_DATA_DIR || path.join(os.homedir(), '.gemini', 'antigravity');
+  return path.join(appDataDir, 'plugin_data', 'agy-context');
 }
 
 function getVaultFilePath(vaultDir = null) {
@@ -63,6 +255,14 @@ function getVaultFilePath(vaultDir = null) {
 
 function getVaultKeyPath(vaultDir = null) {
   return path.join(getVaultDir(vaultDir), '.vault.key');
+}
+
+function getVaultDpapiKeyPath(vaultDir = null) {
+  return path.join(getVaultDir(vaultDir), '.vault.key.dpapi');
+}
+
+export function getOutgoingBackupPath(vaultDir = null) {
+  return path.join(getVaultDir(vaultDir), 'outgoing-credential-backup.json');
 }
 
 export function getLiveQuotaCachePath(vaultDir = null) {
@@ -112,10 +312,10 @@ export function readLiveQuotaCache({ maxAgeMs = 6 * 3600 * 1000, vaultDir = null
 function ensureVaultDir(vaultDir = null) {
   const dir = getVaultDir(vaultDir);
   if (!fs.existsSync(dir)) {
-    fs.mkdirSync(dir, { recursive: true });
-    if (process.platform !== 'win32') {
-      try { fs.chmodSync(dir, 0o700); } catch {}
-    }
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  }
+  if (process.platform !== 'win32') {
+    try { fs.chmodSync(dir, 0o700); } catch {}
   }
   return dir;
 }
@@ -123,7 +323,10 @@ function ensureVaultDir(vaultDir = null) {
 function writeFileAtomic(filePath, content, mode = 0o600) {
   const dir = path.dirname(filePath);
   if (!fs.existsSync(dir)) {
-    fs.mkdirSync(dir, { recursive: true });
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  }
+  if (process.platform !== 'win32') {
+    try { fs.chmodSync(dir, 0o700); } catch {}
   }
   const tmpPath = `${filePath}.tmp.${process.pid}.${Date.now()}`;
   try {
@@ -648,17 +851,25 @@ export function buildQuotaGroupsFromModels(models, knownWeeklyMap = null) {
       if (m.weeklyWindow) {
         weeklyItems.push(m.weeklyWindow);
       }
+      let hasBucketEntries = false;
       if (Array.isArray(m.quotaBuckets)) {
         for (const b of m.quotaBuckets) {
           const w = normalizeWindowEntry(b);
           if (!w) continue;
+          hasBucketEntries = true;
           if (classifyWindowType(b, def.key, knownWeeklyMap) === 'weekly') weeklyItems.push(w);
           else fiveHourItems.push(w);
         }
       }
-      const winType = classifyWindowType({ id: m.id, displayName: m.label, resetTime: m.resetTime }, def.key, knownWeeklyMap);
-      if (winType === 'weekly') weeklyItems.push(m);
-      else fiveHourItems.push(m);
+      if (!hasBucketEntries) {
+        if (m.weeklyWindow) {
+          fiveHourItems.push(m);
+        } else {
+          const winType = classifyWindowType({ id: m.id, displayName: m.label, resetTime: m.resetTime }, def.key, knownWeeklyMap);
+          if (winType === 'weekly') weeklyItems.push(m);
+          else fiveHourItems.push(m);
+        }
+      }
     }
     const weekly = pickMinWindow(weeklyItems);
     const fiveHour = pickMinWindow(fiveHourItems);
@@ -844,7 +1055,19 @@ public static class AgyWinCredRead {
 
   private static string Escape(string s) {
     if (s == null) return "";
-    return s.Replace("\\\\", "\\\\\\\\").Replace("\\"", "\\\\\\"");
+    var sb = new System.Text.StringBuilder(s.Length + 8);
+    foreach (char c in s) {
+      if (c == '\\\\') sb.Append("\\\\\\\\");
+      else if (c == '"') sb.Append("\\\\\\"");
+      else if (c == '\\b') sb.Append("\\\\b");
+      else if (c == '\\f') sb.Append("\\\\f");
+      else if (c == '\\n') sb.Append("\\\\n");
+      else if (c == '\\r') sb.Append("\\\\r");
+      else if (c == '\\t') sb.Append("\\\\t");
+      else if (c < 0x20) sb.AppendFormat(System.Globalization.CultureInfo.InvariantCulture, "\\\\u{0:x4}", (int)c);
+      else sb.Append(c);
+    }
+    return sb.ToString();
   }
 }
 "@
@@ -1089,7 +1312,19 @@ public static class AgyWinCredBatch {
 
   private static string Escape(string s) {
     if (s == null) return "";
-    return s.Replace("\\\\", "\\\\\\\\").Replace("\\"", "\\\\\\"");
+    var sb = new System.Text.StringBuilder(s.Length + 8);
+    foreach (char c in s) {
+      if (c == '\\\\') sb.Append("\\\\\\\\");
+      else if (c == '"') sb.Append("\\\\\\"");
+      else if (c == '\\b') sb.Append("\\\\b");
+      else if (c == '\\f') sb.Append("\\\\f");
+      else if (c == '\\n') sb.Append("\\\\n");
+      else if (c == '\\r') sb.Append("\\\\r");
+      else if (c == '\\t') sb.Append("\\\\t");
+      else if (c < 0x20) sb.AppendFormat(System.Globalization.CultureInfo.InvariantCulture, "\\\\u{0:x4}", (int)c);
+      else sb.Append(c);
+    }
+    return sb.ToString();
   }
 }
 "@
@@ -1215,20 +1450,45 @@ export function createDefaultCredentialAdapter() {
   }
 
   if (platform === 'darwin') {
+    const decodeMacSecurityStdout = (rawBuf) => {
+      let buf = Buffer.isBuffer(rawBuf) ? rawBuf : Buffer.from(rawBuf || '');
+      if (buf.length > 0 && buf[buf.length - 1] === 0x0a) {
+        buf = buf.subarray(0, buf.length - 1);
+        if (buf.length > 0 && buf[buf.length - 1] === 0x0d) {
+          buf = buf.subarray(0, buf.length - 1);
+        }
+      }
+      const ascii = buf.toString('ascii');
+      if (/^0x[0-9a-fA-F]+$/.test(ascii) && ascii.length % 2 === 0) {
+        return Buffer.from(ascii.slice(2), 'hex');
+      }
+      return buf;
+    };
+
+    const execFileBufferAsync = (cmd, args, opts = {}) => new Promise((resolve, reject) => {
+      const child = cp.execFile(cmd, args, { encoding: 'buffer', maxBuffer: 4 * 1024 * 1024, ...opts }, (err, stdout, stderr) => {
+        if (err) {
+          const msg = stderr ? Buffer.from(stderr).toString('utf8').trim() : err.message;
+          return reject(new Error(msg || `${cmd} failed`));
+        }
+        resolve(Buffer.isBuffer(stdout) ? stdout : Buffer.from(stdout || ''));
+      });
+      if (opts.input !== undefined && child.stdin) {
+        child.stdin.end(opts.input);
+      }
+    });
+
     return {
       platform,
       supported: true,
       read() {
         try {
-          const raw = cp.execFileSync(
+          const rawBuf = cp.execFileSync(
             'security',
             ['find-generic-password', '-s', DEFAULT_CRED_SERVICE, '-a', DEFAULT_CRED_ACCOUNT, '-w'],
-            { encoding: 'utf8', timeout: 5000 }
+            { encoding: 'buffer', timeout: 5000, maxBuffer: 4 * 1024 * 1024 }
           );
-          const trimmed = raw.replace(/\r?\n$/, '');
-          const buf = /^0x[0-9a-fA-F]+$/.test(trimmed)
-            ? Buffer.from(trimmed.slice(2), 'hex')
-            : Buffer.from(trimmed, 'utf8');
+          const buf = decodeMacSecurityStdout(rawBuf);
           return {
             found: true,
             targetName: `${DEFAULT_CRED_SERVICE}:${DEFAULT_CRED_ACCOUNT}`,
@@ -1237,6 +1497,25 @@ export function createDefaultCredentialAdapter() {
             blobBase64: buf.toString('base64')
           };
         } catch (err) {
+          return { found: false };
+        }
+      },
+      async readAsync() {
+        try {
+          const rawBuf = await execFileBufferAsync(
+            'security',
+            ['find-generic-password', '-s', DEFAULT_CRED_SERVICE, '-a', DEFAULT_CRED_ACCOUNT, '-w'],
+            { timeout: 5000 }
+          );
+          const buf = decodeMacSecurityStdout(rawBuf);
+          return {
+            found: true,
+            targetName: `${DEFAULT_CRED_SERVICE}:${DEFAULT_CRED_ACCOUNT}`,
+            userName: DEFAULT_CRED_ACCOUNT,
+            persist: 2,
+            blobBase64: buf.toString('base64')
+          };
+        } catch {
           return { found: false };
         }
       },
@@ -1249,29 +1528,121 @@ export function createDefaultCredentialAdapter() {
           timeout: 5000
         });
         return { written: true };
+      },
+      async writeAsync(cred) {
+        const hex = Buffer.from(cred.blobBase64 || '', 'base64').toString('hex');
+        const cmd = `add-generic-password -U -s ${DEFAULT_CRED_SERVICE} -a ${DEFAULT_CRED_ACCOUNT} -X ${hex}\n`;
+        await execFileBufferAsync('security', ['-i'], {
+          input: Buffer.from(cmd, 'utf8'),
+          timeout: 5000
+        });
+        return { written: true };
       }
     };
   }
 
   if (platform === 'linux') {
+    let detectedLinuxSchemaKey = null;
+
+    const stripSingleTrailingLf = (rawBuf) => {
+      const buf = Buffer.isBuffer(rawBuf) ? rawBuf : Buffer.from(rawBuf || '');
+      if (buf.length > 0 && buf[buf.length - 1] === 0x0a) {
+        return buf.subarray(0, buf.length - 1);
+      }
+      return buf;
+    };
+
+    const execFileBufferAsync = (cmd, args, opts = {}) => new Promise((resolve, reject) => {
+      const child = cp.execFile(cmd, args, { encoding: 'buffer', maxBuffer: 4 * 1024 * 1024, ...opts }, (err, stdout, stderr) => {
+        if (err) {
+          const msg = stderr ? Buffer.from(stderr).toString('utf8').trim() : err.message;
+          return reject(new Error(msg || `${cmd} failed`));
+        }
+        resolve(Buffer.isBuffer(stdout) ? stdout : Buffer.from(stdout || ''));
+      });
+      if (opts.input !== undefined && child.stdin) {
+        child.stdin.end(opts.input);
+      }
+    });
+
+    const resolveSchemaKeySync = (cred) => {
+      if (cred?.schemaKey === 'username' || cred?.schemaKey === 'account') return cred.schemaKey;
+      if (detectedLinuxSchemaKey) return detectedLinuxSchemaKey;
+      for (const key of ['username', 'account']) {
+        try {
+          cp.execFileSync('secret-tool', ['lookup', 'service', DEFAULT_CRED_SERVICE, key, DEFAULT_CRED_ACCOUNT], {
+            encoding: 'buffer',
+            timeout: 3000,
+            maxBuffer: 4 * 1024 * 1024
+          });
+          detectedLinuxSchemaKey = key;
+          return key;
+        } catch {}
+      }
+      return 'username';
+    };
+
+    const resolveSchemaKeyAsync = async (cred) => {
+      if (cred?.schemaKey === 'username' || cred?.schemaKey === 'account') return cred.schemaKey;
+      if (detectedLinuxSchemaKey) return detectedLinuxSchemaKey;
+      for (const key of ['username', 'account']) {
+        try {
+          await execFileBufferAsync('secret-tool', ['lookup', 'service', DEFAULT_CRED_SERVICE, key, DEFAULT_CRED_ACCOUNT], {
+            timeout: 3000
+          });
+          detectedLinuxSchemaKey = key;
+          return key;
+        } catch {}
+      }
+      return 'username';
+    };
+
     return {
       platform,
       supported: true,
       read() {
         const queries = [
-          ['lookup', 'service', DEFAULT_CRED_SERVICE, 'username', DEFAULT_CRED_ACCOUNT],
-          ['lookup', 'service', DEFAULT_CRED_SERVICE, 'account', DEFAULT_CRED_ACCOUNT]
+          { schemaKey: 'username', args: ['lookup', 'service', DEFAULT_CRED_SERVICE, 'username', DEFAULT_CRED_ACCOUNT] },
+          { schemaKey: 'account', args: ['lookup', 'service', DEFAULT_CRED_SERVICE, 'account', DEFAULT_CRED_ACCOUNT] }
         ];
-        for (const args of queries) {
+        for (const q of queries) {
           try {
-            const raw = cp.execFileSync('secret-tool', args, { encoding: 'utf8', timeout: 5000 });
-            const clean = raw.replace(/\r?\n$/, '');
+            const rawBuf = cp.execFileSync('secret-tool', q.args, {
+              encoding: 'buffer',
+              timeout: 5000,
+              maxBuffer: 4 * 1024 * 1024
+            });
+            const outBuf = stripSingleTrailingLf(rawBuf);
+            detectedLinuxSchemaKey = q.schemaKey;
             return {
               found: true,
               targetName: `${DEFAULT_CRED_SERVICE}:${DEFAULT_CRED_ACCOUNT}`,
               userName: DEFAULT_CRED_ACCOUNT,
+              schemaKey: q.schemaKey,
               persist: 2,
-              blobBase64: Buffer.from(clean, 'utf8').toString('base64')
+              blobBase64: outBuf.toString('base64')
+            };
+          } catch {}
+        }
+        return { found: false };
+      },
+      async readAsync() {
+        const queries = [
+          { schemaKey: 'username', args: ['lookup', 'service', DEFAULT_CRED_SERVICE, 'username', DEFAULT_CRED_ACCOUNT] },
+          { schemaKey: 'account', args: ['lookup', 'service', DEFAULT_CRED_SERVICE, 'account', DEFAULT_CRED_ACCOUNT] }
+        ];
+        for (const q of queries) {
+          try {
+            const rawBuf = await execFileBufferAsync('secret-tool', q.args, { timeout: 5000 });
+            const outBuf = stripSingleTrailingLf(rawBuf);
+            detectedLinuxSchemaKey = q.schemaKey;
+            return {
+              found: true,
+              targetName: `${DEFAULT_CRED_SERVICE}:${DEFAULT_CRED_ACCOUNT}`,
+              userName: DEFAULT_CRED_ACCOUNT,
+              schemaKey: q.schemaKey,
+              persist: 2,
+              blobBase64: outBuf.toString('base64')
             };
           } catch {}
         }
@@ -1279,12 +1650,23 @@ export function createDefaultCredentialAdapter() {
       },
       write(cred) {
         const buf = Buffer.from(cred.blobBase64 || '', 'base64');
+        const schemaKey = resolveSchemaKeySync(cred);
         cp.execFileSync(
           'secret-tool',
-          ['store', '--label=Antigravity', 'service', DEFAULT_CRED_SERVICE, 'username', DEFAULT_CRED_ACCOUNT],
+          ['store', '--label=Antigravity', 'service', DEFAULT_CRED_SERVICE, schemaKey, DEFAULT_CRED_ACCOUNT],
           { input: buf, timeout: 5000 }
         );
-        return { written: true };
+        return { written: true, schemaKey };
+      },
+      async writeAsync(cred) {
+        const buf = Buffer.from(cred.blobBase64 || '', 'base64');
+        const schemaKey = await resolveSchemaKeyAsync(cred);
+        await execFileBufferAsync(
+          'secret-tool',
+          ['store', '--label=Antigravity', 'service', DEFAULT_CRED_SERVICE, schemaKey, DEFAULT_CRED_ACCOUNT],
+          { input: buf, timeout: 5000 }
+        );
+        return { written: true, schemaKey };
       }
     };
   }
@@ -1321,22 +1703,203 @@ $bytes = [System.Security.Cryptography.ProtectedData]::Unprotect($protected, $nu
 [Console]::Out.Write([Convert]::ToBase64String($bytes))
 `;
 
-function getOrCreateAesKey(vaultDir = null) {
-  ensureVaultDir(vaultDir);
-  const keyPath = getVaultKeyPath(vaultDir);
-  if (fs.existsSync(keyPath)) {
-    const hex = fs.readFileSync(keyPath, 'utf8').trim();
-    if (/^[0-9a-fA-F]{64}$/.test(hex)) {
-      return Buffer.from(hex, 'hex');
-    }
+const VAULT_KEYSTORE_SERVICE = 'agy-context-vault';
+
+function isVaultKeystoreIsolated(vaultDir = null) {
+  if (process.env.AGY_CONTEXT_TEST_MODE === '1') return true;
+  if (process.env.AGY_CONTEXT_PLUGIN_DATA_DIR) return true;
+  if (vaultDir) {
+    const resolvedCustom = path.resolve(vaultDir);
+    const resolvedDefault = path.resolve(getDefaultVaultDir());
+    const differs = process.platform === 'win32'
+      ? resolvedCustom.toLowerCase() !== resolvedDefault.toLowerCase()
+      : resolvedCustom !== resolvedDefault;
+    if (differs) return true;
   }
-  const key = crypto.randomBytes(32);
-  writeFileAtomic(keyPath, key.toString('hex'), 0o600);
-  return key;
+  return false;
 }
 
-function encryptWithAes(normalizedB64, vaultDir = null) {
-  const key = getOrCreateAesKey(vaultDir);
+function getMasterKeyAccountName(vaultDir = null) {
+  const resolved = path.resolve(getVaultDir(vaultDir));
+  const resolvedDefault = path.resolve(getDefaultVaultDir());
+  const isDefault = process.platform === 'win32'
+    ? resolved.toLowerCase() === resolvedDefault.toLowerCase()
+    : resolved === resolvedDefault;
+  if (isDefault) return 'vault-master-key';
+  const dirHash = crypto.createHash('sha256').update(resolved).digest('hex').slice(0, 12);
+  return `vault-master-key-${dirHash}`;
+}
+
+function createMasterKeystoreAdapter(vaultDir = null, keystoreOverride = null) {
+  if (keystoreOverride && typeof keystoreOverride === 'object') {
+    return keystoreOverride;
+  }
+  if (isVaultKeystoreIsolated(vaultDir)) {
+    return { supported: false };
+  }
+
+  const acctName = getMasterKeyAccountName(vaultDir);
+  if (process.platform === 'darwin') {
+    return {
+      supported: true,
+      readKeyHex() {
+        try {
+          const out = cp.execFileSync(
+            'security',
+            ['find-generic-password', '-s', VAULT_KEYSTORE_SERVICE, '-a', acctName, '-w'],
+            { encoding: 'utf8', timeout: 5000 }
+          ).trim();
+          if (/^[0-9a-fA-F]{64}$/.test(out)) return out.toLowerCase();
+          if (/^0x[0-9a-fA-F]+$/.test(out)) {
+            const decoded = Buffer.from(out.slice(2), 'hex').toString('utf8').trim();
+            if (/^[0-9a-fA-F]{64}$/.test(decoded)) return decoded.toLowerCase();
+            if (out.slice(2).length === 64) return out.slice(2).toLowerCase();
+          }
+          return null;
+        } catch {
+          return null;
+        }
+      },
+      writeKeyHex(hex) {
+        const cleanHex = String(hex || '').trim().toLowerCase();
+        if (!/^[0-9a-f]{64}$/.test(cleanHex)) throw new Error('Invalid AES key hex');
+        const cmd = `add-generic-password -U -s ${VAULT_KEYSTORE_SERVICE} -a ${acctName} -w ${cleanHex}\n`;
+        cp.execFileSync('security', ['-i'], { input: cmd, encoding: 'utf8', timeout: 5000 });
+        return true;
+      }
+    };
+  }
+
+  if (process.platform === 'linux') {
+    return {
+      supported: true,
+      readKeyHex() {
+        try {
+          const rawBuf = cp.execFileSync(
+            'secret-tool',
+            ['lookup', 'service', VAULT_KEYSTORE_SERVICE, 'username', acctName],
+            { encoding: 'buffer', timeout: 5000, maxBuffer: 64 * 1024 }
+          );
+          let buf = Buffer.isBuffer(rawBuf) ? rawBuf : Buffer.from(rawBuf || '');
+          if (buf.length > 0 && buf[buf.length - 1] === 0x0a) buf = buf.subarray(0, buf.length - 1);
+          const hex = buf.toString('ascii').trim();
+          return /^[0-9a-fA-F]{64}$/.test(hex) ? hex.toLowerCase() : null;
+        } catch {
+          return null;
+        }
+      },
+      writeKeyHex(hex) {
+        const cleanHex = String(hex || '').trim().toLowerCase();
+        if (!/^[0-9a-f]{64}$/.test(cleanHex)) throw new Error('Invalid AES key hex');
+        cp.execFileSync(
+          'secret-tool',
+          ['store', '--label=agy-context vault master key', 'service', VAULT_KEYSTORE_SERVICE, 'username', acctName],
+          { input: cleanHex, encoding: 'utf8', timeout: 5000 }
+        );
+        return true;
+      }
+    };
+  }
+
+  if (process.platform === 'win32') {
+    const dpapiKeyPath = getVaultDpapiKeyPath(vaultDir);
+    return {
+      supported: true,
+      readKeyHex() {
+        try {
+          if (!fs.existsSync(dpapiKeyPath)) return null;
+          const protectedB64 = fs.readFileSync(dpapiKeyPath, 'utf8').trim();
+          if (!protectedB64) return null;
+          const rawB64 = runPowerShellEncoded(WIN_DPAPI_UNPROTECT_PS, protectedB64, 6000);
+          const buf = Buffer.from(rawB64, 'base64');
+          return buf.length === 32 ? buf.toString('hex') : null;
+        } catch {
+          return null;
+        }
+      },
+      writeKeyHex(hex) {
+        const cleanHex = String(hex || '').trim().toLowerCase();
+        if (!/^[0-9a-f]{64}$/.test(cleanHex)) throw new Error('Invalid AES key hex');
+        const rawB64 = Buffer.from(cleanHex, 'hex').toString('base64');
+        const protectedB64 = runPowerShellEncoded(WIN_DPAPI_PROTECT_PS, rawB64, 6000);
+        if (!protectedB64) throw new Error('DPAPI protect returned empty output');
+        writeFileAtomic(dpapiKeyPath, protectedB64, 0o600);
+        return true;
+      }
+    };
+  }
+
+  return { supported: false };
+}
+
+function findExistingAesKey({ vaultDir = null, keystore = null } = {}) {
+  return withVaultLockSync(vaultDir, () => {
+    const adapter = createMasterKeystoreAdapter(vaultDir, keystore);
+    const keyPath = getVaultKeyPath(vaultDir);
+
+    if (adapter.supported) {
+      try {
+        const storedHex = adapter.readKeyHex();
+        if (storedHex && /^[0-9a-fA-F]{64}$/.test(storedHex)) {
+          if (fs.existsSync(keyPath)) {
+            try {
+              const legacyHex = fs.readFileSync(keyPath, 'utf8').trim();
+              if (legacyHex.toLowerCase() === storedHex.toLowerCase()) {
+                fs.unlinkSync(keyPath);
+              }
+            } catch {}
+          }
+          return Buffer.from(storedHex, 'hex');
+        }
+      } catch {}
+    }
+
+    if (fs.existsSync(keyPath)) {
+      const legacyHex = fs.readFileSync(keyPath, 'utf8').trim();
+      if (/^[0-9a-fA-F]{64}$/.test(legacyHex)) {
+        if (adapter.supported) {
+          try {
+            adapter.writeKeyHex(legacyHex);
+            const verified = adapter.readKeyHex();
+            if (verified && verified.toLowerCase() === legacyHex.toLowerCase()) {
+              try { fs.unlinkSync(keyPath); } catch {}
+            }
+          } catch {}
+        }
+        return Buffer.from(legacyHex, 'hex');
+      }
+    }
+
+    return null;
+  });
+}
+
+function getOrCreateAesKey(vaultDir = null, { keystore = null } = {}) {
+  return withVaultLockSync(vaultDir, () => {
+    ensureVaultDir(vaultDir);
+    const existing = findExistingAesKey({ vaultDir, keystore });
+    if (existing) return existing;
+
+    const key = crypto.randomBytes(32);
+    const hex = key.toString('hex');
+    const adapter = createMasterKeystoreAdapter(vaultDir, keystore);
+    if (adapter.supported) {
+      try {
+        adapter.writeKeyHex(hex);
+        const verified = adapter.readKeyHex();
+        if (verified && verified.toLowerCase() === hex.toLowerCase()) {
+          return key;
+        }
+      } catch {}
+    }
+
+    writeFileAtomic(getVaultKeyPath(vaultDir), hex, 0o600);
+    return key;
+  });
+}
+
+function encryptWithAes(normalizedB64, vaultDir = null, { keystore = null } = {}) {
+  const key = getOrCreateAesKey(vaultDir, { keystore });
   const iv = crypto.randomBytes(12);
   const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
   const encrypted = Buffer.concat([
@@ -1356,10 +1919,10 @@ function encryptWithAes(normalizedB64, vaultDir = null) {
 /**
  * Encrypts a base64 credential blob using Windows DPAPI (on Windows by default) or AES-256-GCM.
  * @param {string} rawBase64
- * @param {{ vaultDir?: string|null, preferDpapi?: boolean }} [options]
+ * @param {{ vaultDir?: string|null, preferDpapi?: boolean, keystore?: object|null }} [options]
  * @returns {{ scheme: string, data: string, iv?: string, tag?: string }}
  */
-export function encryptCredentialBlob(rawBase64, { vaultDir = null, preferDpapi = (process.platform === 'win32') } = {}) {
+export function encryptCredentialBlob(rawBase64, { vaultDir = null, preferDpapi = (process.platform === 'win32'), keystore = null } = {}) {
   const normalizedB64 = Buffer.from(rawBase64 || '', 'base64').toString('base64');
 
   if (preferDpapi && process.platform === 'win32') {
@@ -1374,16 +1937,16 @@ export function encryptCredentialBlob(rawBase64, { vaultDir = null, preferDpapi 
     } catch {}
   }
 
-  return encryptWithAes(normalizedB64, vaultDir);
+  return encryptWithAes(normalizedB64, vaultDir, { keystore });
 }
 
 /**
  * Async variant of encryptCredentialBlob to avoid blocking the Node event loop.
  * @param {string} rawBase64
- * @param {{ vaultDir?: string|null, preferDpapi?: boolean }} [options]
+ * @param {{ vaultDir?: string|null, preferDpapi?: boolean, keystore?: object|null }} [options]
  * @returns {Promise<{ scheme: string, data: string, iv?: string, tag?: string }>}
  */
-export async function encryptCredentialBlobAsync(rawBase64, { vaultDir = null, preferDpapi = (process.platform === 'win32') } = {}) {
+export async function encryptCredentialBlobAsync(rawBase64, { vaultDir = null, preferDpapi = (process.platform === 'win32'), keystore = null } = {}) {
   const normalizedB64 = Buffer.from(rawBase64 || '', 'base64').toString('base64');
 
   if (preferDpapi && process.platform === 'win32') {
@@ -1398,16 +1961,16 @@ export async function encryptCredentialBlobAsync(rawBase64, { vaultDir = null, p
     } catch {}
   }
 
-  return encryptWithAes(normalizedB64, vaultDir);
+  return encryptWithAes(normalizedB64, vaultDir, { keystore });
 }
 
 /**
  * Decrypts an encrypted credential object back to a raw base64 blob.
  * @param {{ scheme: string, data: string, iv?: string, tag?: string }} encObj
- * @param {{ vaultDir?: string|null }} [options]
+ * @param {{ vaultDir?: string|null, keystore?: object|null }} [options]
  * @returns {string} base64 raw credential blob
  */
-export function decryptCredentialBlob(encObj, { vaultDir = null } = {}) {
+export function decryptCredentialBlob(encObj, { vaultDir = null, keystore = null } = {}) {
   if (!encObj || typeof encObj !== 'object' || !encObj.scheme || !encObj.data) {
     throw new Error('凭据密文结构无效');
   }
@@ -1420,14 +1983,24 @@ export function decryptCredentialBlob(encObj, { vaultDir = null } = {}) {
   }
 
   if (encObj.scheme === 'aes-256-gcm-v1') {
-    const keyPath = getVaultKeyPath(vaultDir);
-    if (!fs.existsSync(keyPath)) {
+    if (typeof encObj.iv !== 'string' || !encObj.iv || typeof encObj.tag !== 'string' || !encObj.tag) {
+      throw new Error('凭据密文缺少 IV 或认证标签');
+    }
+    const key = findExistingAesKey({ vaultDir, keystore });
+    if (!key) {
       throw new Error('缺少本地解密密钥 (.vault.key)');
     }
-    const keyHex = fs.readFileSync(keyPath, 'utf8').trim();
-    const key = Buffer.from(keyHex, 'hex');
+    if (key.length !== 32) {
+      throw new Error('本地解密密钥长度无效');
+    }
     const iv = Buffer.from(encObj.iv, 'base64');
+    if (iv.length !== 12) {
+      throw new Error('凭据密文 IV 长度无效');
+    }
     const tag = Buffer.from(encObj.tag, 'base64');
+    if (tag.length !== 16) {
+      throw new Error('凭据密文认证标签长度无效');
+    }
     const ciphertext = Buffer.from(encObj.data, 'base64');
 
     const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
@@ -1443,7 +2016,7 @@ export function decryptCredentialBlob(encObj, { vaultDir = null } = {}) {
 // Vault Persistence & Account Snapshot Operations
 // ============================================================================
 
-function readVault(vaultDir = null) {
+function readVaultUnlocked(vaultDir = null) {
   const filePath = getVaultFilePath(vaultDir);
   if (!fs.existsSync(filePath)) {
     return { version: 1, accounts: [] };
@@ -1456,7 +2029,11 @@ function readVault(vaultDir = null) {
   return { version: parsed.version || 1, accounts: parsed.accounts };
 }
 
-function writeVault(vault, vaultDir = null) {
+function readVault(vaultDir = null) {
+  return withVaultLockSync(vaultDir, () => readVaultUnlocked(vaultDir), { readOnly: true });
+}
+
+function writeVaultUnlocked(vault, vaultDir = null) {
   ensureVaultDir(vaultDir);
   const filePath = getVaultFilePath(vaultDir);
   writeFileAtomic(filePath, JSON.stringify({
@@ -1464,6 +2041,10 @@ function writeVault(vault, vaultDir = null) {
     updatedAt: new Date().toISOString(),
     accounts: vault.accounts || []
   }, null, 2), 0o600);
+}
+
+function writeVault(vault, vaultDir = null) {
+  return withVaultLockSync(vaultDir, () => writeVaultUnlocked(vault, vaultDir));
 }
 
 function resolveWindowResetState(win, nowMs) {
@@ -1663,52 +2244,54 @@ function quotaGroupSignature(snapshot) {
  * @param {{ vaultDir?: string|null, capturedOnSwitch?: boolean }} [options]
  */
 export function updateAccountQuotaSnapshot(quotaData, { vaultDir = null, capturedOnSwitch = false } = {}) {
-  const email = String(quotaData?.account?.email || '').trim();
-  if (!email) return { updated: false, reason: 'missing_email' };
+  return withVaultLockSync(vaultDir, () => {
+    const email = String(quotaData?.account?.email || '').trim();
+    if (!email) return { updated: false, reason: 'missing_email' };
 
-  if (
-    !capturedOnSwitch &&
-    pendingSwitchState &&
-    pendingSwitchState.targetEmail &&
-    email.toLowerCase() !== String(pendingSwitchState.targetEmail).toLowerCase()
-  ) {
-    return { updated: false, reason: 'pending_restart' };
-  }
-
-  const vault = readVault(vaultDir);
-  const id = computeAccountId(email);
-  const idx = vault.accounts.findIndex(a => a.id === id || String(a.email || '').toLowerCase() === email.toLowerCase());
-  if (idx < 0) return { updated: false, reason: 'not_in_vault' };
-
-  const existing = vault.accounts[idx];
-  const nextSnapshot = buildCompactQuotaSnapshot(quotaData, capturedOnSwitch || existing.lastQuota?.capturedOnSwitch);
-  const nextPlanName = quotaData.account.planName || existing.planName || '';
-  const nextPlanTier = quotaData.account.planTier || existing.planTier || '';
-
-  if (!capturedOnSwitch && existing.lastQuota) {
-    const prevSig = quotaGroupSignature(existing.lastQuota);
-    const nextSig = quotaGroupSignature(nextSnapshot);
-    const prevTs = Date.parse(existing.lastQuota.fetchedAt || 0) || 0;
     if (
-      prevSig === nextSig &&
-      existing.planName === nextPlanName &&
-      existing.planTier === nextPlanTier &&
-      (Date.now() - prevTs < 300000)
+      !capturedOnSwitch &&
+      pendingSwitchState &&
+      pendingSwitchState.targetEmail &&
+      email.toLowerCase() !== String(pendingSwitchState.targetEmail).toLowerCase()
     ) {
-      return { updated: false, reason: 'unchanged' };
+      return { updated: false, reason: 'pending_restart' };
     }
-  }
 
-  vault.accounts[idx] = {
-    ...existing,
-    name: quotaData.account.name || existing.name || '',
-    planName: nextPlanName,
-    planTier: nextPlanTier,
-    lastUsedAt: new Date().toISOString(),
-    lastQuota: nextSnapshot
-  };
-  writeVault(vault, vaultDir);
-  return { updated: true, account: sanitizeAccountForClient(vault.accounts[idx], email) };
+    const vault = readVaultUnlocked(vaultDir);
+    const id = computeAccountId(email);
+    const idx = vault.accounts.findIndex(a => a.id === id || String(a.email || '').toLowerCase() === email.toLowerCase());
+    if (idx < 0) return { updated: false, reason: 'not_in_vault' };
+
+    const existing = vault.accounts[idx];
+    const nextSnapshot = buildCompactQuotaSnapshot(quotaData, capturedOnSwitch || existing.lastQuota?.capturedOnSwitch);
+    const nextPlanName = quotaData.account.planName || existing.planName || '';
+    const nextPlanTier = quotaData.account.planTier || existing.planTier || '';
+
+    if (!capturedOnSwitch && existing.lastQuota) {
+      const prevSig = quotaGroupSignature(existing.lastQuota);
+      const nextSig = quotaGroupSignature(nextSnapshot);
+      const prevTs = Date.parse(existing.lastQuota.fetchedAt || 0) || 0;
+      if (
+        prevSig === nextSig &&
+        existing.planName === nextPlanName &&
+        existing.planTier === nextPlanTier &&
+        (Date.now() - prevTs < 300000)
+      ) {
+        return { updated: false, reason: 'unchanged' };
+      }
+    }
+
+    vault.accounts[idx] = {
+      ...existing,
+      name: quotaData.account.name || existing.name || '',
+      planName: nextPlanName,
+      planTier: nextPlanTier,
+      lastUsedAt: new Date().toISOString(),
+      lastQuota: nextSnapshot
+    };
+    writeVaultUnlocked(vault, vaultDir);
+    return { updated: true, account: sanitizeAccountForClient(vault.accounts[idx], email) };
+  });
 }
 
 function validateCapturePreconditions(quotaData, adapter) {
@@ -1746,6 +2329,7 @@ function findCaptureTargetInVault(vault, email, credentialHash) {
 
 function commitCapturedAccountEntry(vault, { id, idx, existing, email, quotaData, cred, credentialHash, encryptedBlob, vaultDir, capturedOnSwitch = false }) {
   const nowIso = new Date().toISOString();
+  const resolvedSchemaKey = cred.schemaKey || existing?.schemaKey || null;
   const entry = {
     id,
     email,
@@ -1755,6 +2339,7 @@ function commitCapturedAccountEntry(vault, { id, idx, existing, email, quotaData
     planTier: quotaData.account.planTier || existing?.planTier || '',
     targetName: cred.targetName || existing?.targetName || DEFAULT_WIN_TARGET,
     userName: cred.userName || existing?.userName || DEFAULT_CRED_ACCOUNT,
+    ...(resolvedSchemaKey ? { schemaKey: resolvedSchemaKey } : {}),
     persist: cred.persist || existing?.persist || 2,
     credentialHash,
     encryptedBlob,
@@ -1779,39 +2364,41 @@ function commitCapturedAccountEntry(vault, { id, idx, existing, email, quotaData
  * @param {{ credAdapter?: object|null, vaultDir?: string|null, preferDpapi?: boolean, capturedOnSwitch?: boolean }} [options]
  */
 export function captureCurrentAccountSnapshot(quotaData, { credAdapter = null, vaultDir = null, preferDpapi = (process.platform === 'win32'), capturedOnSwitch = false } = {}) {
-  const adapter = credAdapter || createDefaultCredentialAdapter();
-  const check = validateCapturePreconditions(quotaData, adapter);
-  if (!check.ok) return check.result;
-  const email = check.email;
+  return withVaultLockSync(vaultDir, () => {
+    const adapter = credAdapter || createDefaultCredentialAdapter();
+    const check = validateCapturePreconditions(quotaData, adapter);
+    if (!check.ok) return check.result;
+    const email = check.email;
 
-  const cred = adapter.read();
-  if (!cred || !cred.found || !cred.blobBase64) {
-    return { captured: false, reason: 'no_credential' };
-  }
+    const cred = adapter.read();
+    if (!cred || !cred.found || !cred.blobBase64) {
+      return { captured: false, reason: 'no_credential' };
+    }
 
-  const rawBuf = Buffer.from(cred.blobBase64, 'base64');
-  const credentialHash = crypto.createHash('sha256').update(rawBuf).digest('hex');
-  const vault = readVault(vaultDir);
-  const { id, idx, existing, duplicateOther } = findCaptureTargetInVault(vault, email, credentialHash);
-  if (duplicateOther) {
-    return { captured: false, reason: 'duplicate_credential_hash' };
-  }
+    const rawBuf = Buffer.from(cred.blobBase64, 'base64');
+    const credentialHash = crypto.createHash('sha256').update(rawBuf).digest('hex');
+    const vault = readVaultUnlocked(vaultDir);
+    const { id, idx, existing, duplicateOther } = findCaptureTargetInVault(vault, email, credentialHash);
+    if (duplicateOther) {
+      return { captured: false, reason: 'duplicate_credential_hash' };
+    }
 
-  let encryptedBlob = existing?.encryptedBlob || null;
-  const hashChanged = !existing || existing.credentialHash !== credentialHash || !encryptedBlob;
-  if (hashChanged) {
-    encryptedBlob = encryptCredentialBlob(cred.blobBase64, { vaultDir, preferDpapi });
-  }
+    let encryptedBlob = existing?.encryptedBlob || null;
+    const hashChanged = !existing || existing.credentialHash !== credentialHash || !encryptedBlob;
+    if (hashChanged) {
+      encryptedBlob = encryptCredentialBlob(cred.blobBase64, { vaultDir, preferDpapi });
+    }
 
-  const entry = commitCapturedAccountEntry(vault, {
-    id, idx, existing, email, quotaData, cred, credentialHash, encryptedBlob, vaultDir, capturedOnSwitch
+    const entry = commitCapturedAccountEntry(vault, {
+      id, idx, existing, email, quotaData, cred, credentialHash, encryptedBlob, vaultDir, capturedOnSwitch
+    });
+    return {
+      captured: true,
+      updated: hashChanged,
+      isNew: idx < 0,
+      account: sanitizeAccountForClient(entry, email)
+    };
   });
-  return {
-    captured: true,
-    updated: hashChanged,
-    isNew: idx < 0,
-    account: sanitizeAccountForClient(entry, email)
-  };
 }
 
 /**
@@ -1948,7 +2535,11 @@ async function executeFetchAccountQuota({ forceRefresh = false, autoCapture = tr
   let probeResult = null;
   let lastErr = null;
 
-  if (!lsAuthOverride && cachedWorkingCandidate) {
+  if (forceRefresh && !lsAuthOverride) {
+    cachedWorkingCandidate = null;
+  }
+
+  if (!forceRefresh && !lsAuthOverride && cachedWorkingCandidate) {
     try {
       probeResult = await queryCandidateQuota(cachedWorkingCandidate, rpcMeta);
     } catch (err) {
@@ -2209,69 +2800,105 @@ function finalizeAccountSwitch(accountId, outgoingQuota, backedUpOutgoing, vault
   };
 }
 
+function backupOutgoingAnonymousCredential(curCred, credentialHash, encryptedBlob, vaultDir) {
+  ensureVaultDir(vaultDir);
+  const backupPath = getOutgoingBackupPath(vaultDir);
+  writeFileAtomic(backupPath, JSON.stringify({
+    version: 1,
+    backedUpAt: new Date().toISOString(),
+    targetName: curCred?.targetName || DEFAULT_WIN_TARGET,
+    userName: curCred?.userName || DEFAULT_CRED_ACCOUNT,
+    ...(curCred?.schemaKey ? { schemaKey: curCred.schemaKey } : {}),
+    persist: curCred?.persist || 2,
+    credentialHash,
+    encryptedBlob
+  }, null, 2), 0o600);
+}
+
 /**
  * Switches the OS credential to the specified vault account (synchronous variant for tests/CLI).
  * Backs up the outgoing account's latest OS credential and quota snapshot before overwriting.
  * @param {string} accountId
- * @param {{ currentQuota?: object|null, credAdapter?: object|null, vaultDir?: string|null }} [options]
+ * @param {{ currentQuota?: object|null, credAdapter?: object|null, vaultDir?: string|null, preferDpapi?: boolean }} [options]
  */
-export function switchAccount(accountId, { currentQuota = null, credAdapter = null, vaultDir = null } = {}) {
-  const resolved = resolveSwitchTargets(accountId, vaultDir);
-  if (!resolved.ok) return resolved.result;
+export function switchAccount(accountId, { currentQuota = null, credAdapter = null, vaultDir = null, preferDpapi = (process.platform === 'win32') } = {}) {
+  return withVaultLockSync(vaultDir, () => {
+    const resolved = resolveSwitchTargets(accountId, vaultDir);
+    if (!resolved.ok) return resolved.result;
 
-  const adapter = credAdapter || createDefaultCredentialAdapter();
-  if (!adapter.supported) {
-    return { success: false, error: `当前系统暂不支持凭据写入: ${process.platform}` };
-  }
+    const adapter = credAdapter || createDefaultCredentialAdapter();
+    if (!adapter.supported) {
+      return { success: false, error: `当前系统暂不支持凭据写入: ${process.platform}` };
+    }
 
-  const target = resolved.target;
-  const outgoingQuota = currentQuota || cachedQuotaState?.data || null;
-  const isSwitchingToDifferentEmail = Boolean(
-    outgoingQuota?.account?.email &&
-    outgoingQuota.account.email.toLowerCase() !== String(target.email || '').toLowerCase()
-  );
-  const skipDuplicateCheck = Boolean(pendingSwitchState && pendingSwitchState.targetId === target.id);
+    const target = resolved.target;
+    const outgoingQuota = currentQuota || cachedQuotaState?.data || null;
+    const outgoingEmail = String(outgoingQuota?.account?.email || '').trim();
+    const targetEmailLower = String(target.email || '').toLowerCase();
+    const isSwitchingToDifferentEmail = Boolean(
+      outgoingEmail &&
+      outgoingEmail.toLowerCase() !== targetEmailLower
+    );
+    const isKnownSameEmail = Boolean(
+      outgoingEmail &&
+      outgoingEmail.toLowerCase() === targetEmailLower
+    );
+    const skipDuplicateCheck = Boolean(pendingSwitchState && pendingSwitchState.targetId === target.id);
+    const shouldCheckDuplicate = !isKnownSameEmail && !skipDuplicateCheck;
 
-  if (isSwitchingToDifferentEmail && !skipDuplicateCheck) {
-    const curCred = adapter.read();
-    if (curCred && curCred.found && curCred.blobBase64) {
-      const curHash = crypto.createHash('sha256').update(Buffer.from(curCred.blobBase64, 'base64')).digest('hex');
-      if (target.credentialHash && target.credentialHash === curHash) {
-        return {
-          success: false,
-          error: '该账号本地凭据快照与当前登录账号相同（可能因旧版本切换前未重启导致覆盖），请先在 Antigravity 中退出并重新登录该账号一次以重新捕获独立凭据。'
-        };
+    let cachedLiveCred = null;
+    let cachedLiveHash = '';
+    if (shouldCheckDuplicate || (!pendingSwitchState && !outgoingEmail)) {
+      const curCred = adapter.read();
+      if (curCred && curCred.found && curCred.blobBase64) {
+        cachedLiveCred = curCred;
+        cachedLiveHash = crypto.createHash('sha256').update(Buffer.from(curCred.blobBase64, 'base64')).digest('hex');
+        if (shouldCheckDuplicate && target.credentialHash && target.credentialHash === cachedLiveHash) {
+          return {
+            success: false,
+            error: '该账号本地凭据快照与当前登录账号相同（可能因旧版本切换前未重启导致覆盖），请先在 Antigravity 中退出并重新登录该账号一次以重新捕获独立凭据。'
+          };
+        }
       }
     }
-  }
 
-  let backedUpOutgoing = false;
-  if (!pendingSwitchState && isSwitchingToDifferentEmail) {
-    try {
-      updateAccountQuotaSnapshot(outgoingQuota, { vaultDir, capturedOnSwitch: true });
-      const cap = captureCurrentAccountSnapshot(outgoingQuota, { credAdapter: adapter, vaultDir, capturedOnSwitch: true });
-      backedUpOutgoing = Boolean(cap?.captured);
-    } catch (err) {
-      console.warn('[agy-context] Outgoing account backup failed before switch:', err.message);
+    let backedUpOutgoing = false;
+    if (!pendingSwitchState && isSwitchingToDifferentEmail) {
+      try {
+        updateAccountQuotaSnapshot(outgoingQuota, { vaultDir, capturedOnSwitch: true });
+        const cap = captureCurrentAccountSnapshot(outgoingQuota, { credAdapter: adapter, vaultDir, preferDpapi, capturedOnSwitch: true });
+        backedUpOutgoing = Boolean(cap?.captured);
+      } catch (err) {
+        console.warn('[agy-context] Outgoing account backup failed before switch:', err.message);
+      }
+    } else if (!pendingSwitchState && !outgoingEmail && cachedLiveCred && cachedLiveHash) {
+      try {
+        const enc = encryptCredentialBlob(cachedLiveCred.blobBase64, { vaultDir, preferDpapi });
+        backupOutgoingAnonymousCredential(cachedLiveCred, cachedLiveHash, enc, vaultDir);
+        backedUpOutgoing = true;
+      } catch (err) {
+        console.warn('[agy-context] Anonymous outgoing account backup failed before switch:', err.message);
+      }
     }
-  }
 
-  const latestVault = readVault(vaultDir);
-  const latestIdx = latestVault.accounts.findIndex(a => a.id === accountId);
-  if (latestIdx < 0) {
-    return { success: false, error: '账号快照状态异常，请刷新后重试' };
-  }
-  const latestTarget = latestVault.accounts[latestIdx];
+    const latestVault = readVaultUnlocked(vaultDir);
+    const latestIdx = latestVault.accounts.findIndex(a => a.id === accountId);
+    if (latestIdx < 0) {
+      return { success: false, error: '账号快照状态异常，请刷新后重试' };
+    }
+    const latestTarget = latestVault.accounts[latestIdx];
 
-  const rawBlobBase64 = decryptCredentialBlob(latestTarget.encryptedBlob, { vaultDir });
-  adapter.write({
-    targetName: latestTarget.targetName || DEFAULT_WIN_TARGET,
-    userName: latestTarget.userName || DEFAULT_CRED_ACCOUNT,
-    persist: latestTarget.persist || 2,
-    blobBase64: rawBlobBase64
+    const rawBlobBase64 = decryptCredentialBlob(latestTarget.encryptedBlob, { vaultDir });
+    adapter.write({
+      targetName: latestTarget.targetName || DEFAULT_WIN_TARGET,
+      userName: latestTarget.userName || DEFAULT_CRED_ACCOUNT,
+      ...(latestTarget.schemaKey ? { schemaKey: latestTarget.schemaKey } : {}),
+      persist: latestTarget.persist || 2,
+      blobBase64: rawBlobBase64
+    });
+
+    return finalizeAccountSwitch(accountId, outgoingQuota, backedUpOutgoing, vaultDir);
   });
-
-  return finalizeAccountSwitch(accountId, outgoingQuota, backedUpOutgoing, vaultDir);
 }
 
 /**
@@ -2294,11 +2921,17 @@ export function switchAccountAsync(accountId, { currentQuota = null, credAdapter
     const target = resolved.target;
     const outgoingQuota = currentQuota || cachedQuotaState?.data || null;
     const outgoingEmail = String(outgoingQuota?.account?.email || '').trim();
+    const targetEmailLower = String(target.email || '').toLowerCase();
     const isSwitchingToDifferentEmail = Boolean(
       outgoingEmail &&
-      outgoingEmail.toLowerCase() !== String(target.email || '').toLowerCase()
+      outgoingEmail.toLowerCase() !== targetEmailLower
+    );
+    const isKnownSameEmail = Boolean(
+      outgoingEmail &&
+      outgoingEmail.toLowerCase() === targetEmailLower
     );
     const skipDuplicateCheck = Boolean(pendingSwitchState && pendingSwitchState.targetId === target.id);
+    const shouldCheckDuplicate = !isKnownSameEmail && !skipDuplicateCheck;
 
     // Fast Windows single-PowerShell batch path when using default OS adapter
     if (process.platform === 'win32' && !credAdapter) {
@@ -2309,8 +2942,8 @@ export function switchAccountAsync(accountId, { currentQuota = null, credAdapter
 
       const useInScriptDpapiDecrypt = enc.scheme === 'win-dpapi-v1';
       const targetBlobBase64 = useInScriptDpapiDecrypt ? '' : decryptCredentialBlob(enc, { vaultDir });
-      const shouldCheckCurrent = isSwitchingToDifferentEmail && !skipDuplicateCheck;
-      const shouldCaptureOutgoing = Boolean(!pendingSwitchState && isSwitchingToDifferentEmail);
+      const shouldCheckCurrent = shouldCheckDuplicate;
+      const shouldCaptureOutgoing = Boolean(!pendingSwitchState && (isSwitchingToDifferentEmail || !outgoingEmail));
 
       const batchPayload = JSON.stringify({
         checkCurrent: shouldCheckCurrent,
@@ -2342,40 +2975,48 @@ export function switchAccountAsync(accountId, { currentQuota = null, credAdapter
       let backedUpOutgoing = false;
       if (shouldCaptureOutgoing) {
         if (out.outgoing && out.outgoing.found && out.outgoing.credentialHash) {
-          const vault = readVault(vaultDir);
-          const { id, idx, existing, duplicateOther } = findCaptureTargetInVault(vault, outgoingEmail, out.outgoing.credentialHash);
-          if (!duplicateOther) {
-            let outgoingEnc = existing?.encryptedBlob || null;
-            const hashChanged = !existing || existing.credentialHash !== out.outgoing.credentialHash || !outgoingEnc;
-            if (hashChanged) {
-              if (out.outgoing.protectedBase64) {
-                outgoingEnc = { scheme: 'win-dpapi-v1', data: out.outgoing.protectedBase64 };
-              } else if (out.outgoing.rawBase64) {
-                outgoingEnc = encryptWithAes(Buffer.from(out.outgoing.rawBase64, 'base64').toString('base64'), vaultDir);
+          let outgoingEnc = null;
+          if (out.outgoing.protectedBase64) {
+            outgoingEnc = { scheme: 'win-dpapi-v1', data: out.outgoing.protectedBase64 };
+          } else if (out.outgoing.rawBase64) {
+            outgoingEnc = encryptWithAes(Buffer.from(out.outgoing.rawBase64, 'base64').toString('base64'), vaultDir);
+          }
+
+          if (isSwitchingToDifferentEmail) {
+            const vault = readVaultUnlocked(vaultDir);
+            const { id, idx, existing, duplicateOther } = findCaptureTargetInVault(vault, outgoingEmail, out.outgoing.credentialHash);
+            if (!duplicateOther) {
+              let entryEnc = existing?.encryptedBlob || null;
+              const hashChanged = !existing || existing.credentialHash !== out.outgoing.credentialHash || !entryEnc;
+              if (hashChanged && outgoingEnc) {
+                entryEnc = outgoingEnc;
+              }
+              if (entryEnc) {
+                commitCapturedAccountEntry(vault, {
+                  id,
+                  idx,
+                  existing,
+                  email: outgoingEmail,
+                  quotaData: outgoingQuota,
+                  cred: {
+                    targetName: out.outgoing.targetName || DEFAULT_WIN_TARGET,
+                    userName: out.outgoing.userName || DEFAULT_CRED_ACCOUNT,
+                    persist: out.outgoing.persist || 2
+                  },
+                  credentialHash: out.outgoing.credentialHash,
+                  encryptedBlob: entryEnc,
+                  vaultDir,
+                  capturedOnSwitch: true
+                });
+                backedUpOutgoing = true;
               }
             }
-            if (outgoingEnc) {
-              commitCapturedAccountEntry(vault, {
-                id,
-                idx,
-                existing,
-                email: outgoingEmail,
-                quotaData: outgoingQuota,
-                cred: {
-                  targetName: out.outgoing.targetName || DEFAULT_WIN_TARGET,
-                  userName: out.outgoing.userName || DEFAULT_CRED_ACCOUNT,
-                  persist: out.outgoing.persist || 2
-                },
-                credentialHash: out.outgoing.credentialHash,
-                encryptedBlob: outgoingEnc,
-                vaultDir,
-                capturedOnSwitch: true
-              });
-              backedUpOutgoing = true;
-            }
+          } else if (outgoingEnc) {
+            backupOutgoingAnonymousCredential(out.outgoing, out.outgoing.credentialHash, outgoingEnc, vaultDir);
+            backedUpOutgoing = true;
           }
         }
-        if (!backedUpOutgoing) {
+        if (isSwitchingToDifferentEmail && !backedUpOutgoing) {
           updateAccountQuotaSnapshot(outgoingQuota, { vaultDir, capturedOnSwitch: true });
         }
       }
@@ -2384,11 +3025,14 @@ export function switchAccountAsync(accountId, { currentQuota = null, credAdapter
     }
 
     // Non-Windows or injected test adapter async path: verify duplicate hash before modifying anything
-    if (isSwitchingToDifferentEmail && !skipDuplicateCheck) {
+    let cachedLiveCred = null;
+    let cachedLiveHash = '';
+    if (shouldCheckDuplicate || (!pendingSwitchState && !outgoingEmail)) {
       const curCred = typeof adapter.readAsync === 'function' ? await adapter.readAsync() : adapter.read();
       if (curCred && curCred.found && curCred.blobBase64) {
-        const curHash = crypto.createHash('sha256').update(Buffer.from(curCred.blobBase64, 'base64')).digest('hex');
-        if (target.credentialHash && target.credentialHash === curHash) {
+        cachedLiveCred = curCred;
+        cachedLiveHash = crypto.createHash('sha256').update(Buffer.from(curCred.blobBase64, 'base64')).digest('hex');
+        if (shouldCheckDuplicate && target.credentialHash && target.credentialHash === cachedLiveHash) {
           return {
             success: false,
             error: '该账号本地凭据快照与当前登录账号相同（可能因旧版本切换前未重启导致覆盖），请先在 Antigravity 中退出并重新登录该账号一次以重新捕获独立凭据。'
@@ -2401,11 +3045,11 @@ export function switchAccountAsync(accountId, { currentQuota = null, credAdapter
     if (!pendingSwitchState && isSwitchingToDifferentEmail) {
       try {
         updateAccountQuotaSnapshot(outgoingQuota, { vaultDir, capturedOnSwitch: true });
-        const curCred = typeof adapter.readAsync === 'function' ? await adapter.readAsync() : adapter.read();
+        const curCred = cachedLiveCred || (typeof adapter.readAsync === 'function' ? await adapter.readAsync() : adapter.read());
         if (curCred && curCred.found && curCred.blobBase64) {
           const rawBuf = Buffer.from(curCred.blobBase64, 'base64');
-          const credentialHash = crypto.createHash('sha256').update(rawBuf).digest('hex');
-          const vault = readVault(vaultDir);
+          const credentialHash = cachedLiveHash || crypto.createHash('sha256').update(rawBuf).digest('hex');
+          const vault = readVaultUnlocked(vaultDir);
           const { id, idx, existing, duplicateOther } = findCaptureTargetInVault(vault, outgoingEmail, credentialHash);
           if (!duplicateOther) {
             let encryptedBlob = existing?.encryptedBlob || null;
@@ -2421,9 +3065,17 @@ export function switchAccountAsync(accountId, { currentQuota = null, credAdapter
       } catch (err) {
         console.warn('[agy-context] Outgoing account async backup failed before switch:', err.message);
       }
+    } else if (!pendingSwitchState && !outgoingEmail && cachedLiveCred && cachedLiveHash) {
+      try {
+        const enc = await encryptCredentialBlobAsync(cachedLiveCred.blobBase64, { vaultDir, preferDpapi });
+        backupOutgoingAnonymousCredential(cachedLiveCred, cachedLiveHash, enc, vaultDir);
+        backedUpOutgoing = true;
+      } catch (err) {
+        console.warn('[agy-context] Anonymous outgoing account async backup failed before switch:', err.message);
+      }
     }
 
-    const latestVault = readVault(vaultDir);
+    const latestVault = readVaultUnlocked(vaultDir);
     const latestIdx = latestVault.accounts.findIndex(a => a.id === accountId);
     if (latestIdx < 0) {
       return { success: false, error: '账号快照状态异常，请刷新后重试' };
@@ -2434,6 +3086,7 @@ export function switchAccountAsync(accountId, { currentQuota = null, credAdapter
     const writePayload = {
       targetName: latestTarget.targetName || DEFAULT_WIN_TARGET,
       userName: latestTarget.userName || DEFAULT_CRED_ACCOUNT,
+      ...(latestTarget.schemaKey ? { schemaKey: latestTarget.schemaKey } : {}),
       persist: latestTarget.persist || 2,
       blobBase64: rawBlobBase64
     };
@@ -2465,19 +3118,21 @@ export function deleteAccountAsync(accountId, options = {}) {
  * @param {{ vaultDir?: string|null }} [options]
  */
 export function updateAccountAlias(accountId, alias, { vaultDir = null } = {}) {
-  const vault = readVault(vaultDir);
-  const idx = vault.accounts.findIndex(a => a.id === accountId);
-  if (idx < 0) {
-    return { success: false, error: '未找到指定账号' };
-  }
-  const trimmed = String(alias || '').trim().slice(0, 128);
-  const email = String(vault.accounts[idx].email || '').trim();
-  vault.accounts[idx].alias = (trimmed && trimmed.toLowerCase() !== email.toLowerCase()) ? trimmed : '';
-  writeVault(vault, vaultDir);
-  return {
-    success: true,
-    account: sanitizeAccountForClient(vault.accounts[idx], cachedQuotaState?.data?.account?.email || '')
-  };
+  return withVaultLockSync(vaultDir, () => {
+    const vault = readVaultUnlocked(vaultDir);
+    const idx = vault.accounts.findIndex(a => a.id === accountId);
+    if (idx < 0) {
+      return { success: false, error: '未找到指定账号' };
+    }
+    const trimmed = String(alias || '').trim().slice(0, 128);
+    const email = String(vault.accounts[idx].email || '').trim();
+    vault.accounts[idx].alias = (trimmed && trimmed.toLowerCase() !== email.toLowerCase()) ? trimmed : '';
+    writeVaultUnlocked(vault, vaultDir);
+    return {
+      success: true,
+      account: sanitizeAccountForClient(vault.accounts[idx], cachedQuotaState?.data?.account?.email || '')
+    };
+  });
 }
 
 /**
@@ -2486,17 +3141,19 @@ export function updateAccountAlias(accountId, alias, { vaultDir = null } = {}) {
  * @param {{ vaultDir?: string|null }} [options]
  */
 export function deleteAccount(accountId, { vaultDir = null } = {}) {
-  const vault = readVault(vaultDir);
-  const before = vault.accounts.length;
-  vault.accounts = vault.accounts.filter(a => a.id !== accountId);
-  if (vault.accounts.length === before) {
-    return { success: false, error: '未找到指定账号' };
-  }
-  writeVault(vault, vaultDir);
-  return {
-    success: true,
-    remaining: vault.accounts.length
-  };
+  return withVaultLockSync(vaultDir, () => {
+    const vault = readVaultUnlocked(vaultDir);
+    const before = vault.accounts.length;
+    vault.accounts = vault.accounts.filter(a => a.id !== accountId);
+    if (vault.accounts.length === before) {
+      return { success: false, error: '未找到指定账号' };
+    }
+    writeVaultUnlocked(vault, vaultDir);
+    return {
+      success: true,
+      remaining: vault.accounts.length
+    };
+  });
 }
 
 // ============================================================================
@@ -2606,14 +3263,17 @@ function collectAntigravityPids() {
     } catch {}
   } else if (process.platform === 'linux') {
     try {
-      const out = cp.execFileSync('ps', ['-axo', 'pid=,comm='], { encoding: 'utf8', timeout: 2500 });
+      const out = cp.execFileSync('ps', ['-axo', 'pid=,args='], { encoding: 'utf8', timeout: 2500 });
       for (const line of out.split(/\r?\n/)) {
         const m = line.trim().match(/^(\d+)\s+(.+)$/);
         if (!m) continue;
         const pid = Number(m[1]);
-        const comm = m[2];
+        const args = m[2];
         if (!Number.isInteger(pid) || pid <= 1 || pid === selfPid) continue;
-        if (/(?:^|\/)antigravity$|language_server_linux/i.test(comm)) {
+        const firstTok = args.split(/\s+/)[0] || '';
+        if (/(?:^|\/)(?:node|sh|bash|zsh|grep|ps)$/i.test(firstTok)) continue;
+        const exePart = args.split(/\s+--|\s+-[a-zA-Z]/)[0].trim();
+        if (/(?:^|\/)antigravity(?:\s|$)|language_server_linux/i.test(exePart)) {
           pids.add(pid);
         }
       }
@@ -2802,6 +3462,7 @@ export function restartAntigravityApp() {
 
     if (!wmiLaunched) {
       const child = fallbackSpawn();
+      child.on('error', () => {});
       child.unref();
     }
     return {
@@ -2894,6 +3555,7 @@ export function restartAntigravityApp() {
       stdio: 'ignore',
       env
     });
+    child.on('error', () => {});
     child.unref();
     return { success: true, restarting: true, launchMethod: 'node-detached', executablePath: exePath };
   }
@@ -2914,14 +3576,17 @@ export function restartAntigravityApp() {
       const scanLivePids = () => {
         const outSet = new Set();
         try {
-          const out = cp.execFileSync('ps', ['-axo', 'pid=,comm='], { encoding: 'utf8', timeout: 2500 });
+          const out = cp.execFileSync('ps', ['-axo', 'pid=,args='], { encoding: 'utf8', timeout: 2500 });
           for (const line of out.split(/\\r?\\n/)) {
             const m = line.trim().match(/^(\\d+)\\s+(.+)$/);
             if (!m) continue;
             const pid = Number(m[1]);
-            const comm = m[2];
+            const args = m[2];
             if (!Number.isInteger(pid) || pid <= 1 || pid === process.pid) continue;
-            if (/(?:^|\\/)antigravity$|language_server_linux/i.test(comm)) outSet.add(pid);
+            const firstTok = args.split(/\\s+/)[0] || '';
+            if (/(?:^|\\/)(?:node|sh|bash|zsh|grep|ps)$/i.test(firstTok)) continue;
+            const exePart = args.split(/\\s+--|\\s+-[a-zA-Z]/)[0].trim();
+            if (/(?:^|\\/)antigravity(?:\\s|$)|language_server_linux/i.test(exePart)) outSet.add(pid);
           }
         } catch {}
         return outSet;
@@ -2945,6 +3610,7 @@ export function restartAntigravityApp() {
         }
         await sleep(400);
         const child = cp.spawn(exePath, [], { detached: true, stdio: 'ignore' });
+        child.on('error', () => {});
         child.unref();
         logs.push('[' + new Date().toISOString() + '] spawned pid=' + (child.pid || 'unknown'));
         if (logPath) try { fs.writeFileSync(logPath, logs.join('\\n') + '\\n', 'utf8'); } catch {}
@@ -2961,14 +3627,25 @@ export function restartAntigravityApp() {
     };
     if (standaloneNode) delete env.ELECTRON_RUN_AS_NODE;
     else env.ELECTRON_RUN_AS_NODE = '1';
+    const spawnDetachedFallback = () => {
+      const direct = cp.spawn(workerExec, ['-e', linuxWorker], { detached: true, stdio: 'ignore', env });
+      direct.on('error', () => {});
+      direct.unref();
+    };
     let launchMethod = 'node-detached';
     try {
+      let fellBack = false;
       const child = cp.spawn('setsid', [workerExec, '-e', linuxWorker], { detached: true, stdio: 'ignore', env });
+      child.on('error', () => {
+        if (!fellBack) {
+          fellBack = true;
+          try { spawnDetachedFallback(); } catch {}
+        }
+      });
       child.unref();
       launchMethod = 'setsid-node';
     } catch {
-      const child = cp.spawn(workerExec, ['-e', linuxWorker], { detached: true, stdio: 'ignore', env });
-      child.unref();
+      spawnDetachedFallback();
     }
     return { success: true, restarting: true, launchMethod, executablePath: exePath };
   }

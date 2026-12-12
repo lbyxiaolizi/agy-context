@@ -11,6 +11,7 @@ import cp from 'node:child_process';
 import http from 'node:http';
 import https from 'node:https';
 import crypto from 'node:crypto';
+import zlib from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
 
@@ -68,6 +69,30 @@ export function formatCompactNumber(num) {
   return num.toString();
 }
 
+function getAppDataDir() {
+  return process.env.ANTIGRAVITY_APP_DATA_DIR || path.join(os.homedir(), '.gemini', 'antigravity');
+}
+
+function getPluginDataDir() {
+  if (process.env.AGY_CONTEXT_PLUGIN_DATA_DIR) {
+    return path.resolve(process.env.AGY_CONTEXT_PLUGIN_DATA_DIR);
+  }
+  return path.join(getAppDataDir(), 'plugin_data', 'agy-context');
+}
+
+function getDiskIndexPath() {
+  return path.join(getPluginDataDir(), 'token-index.v1.json');
+}
+
+function ensurePrivateDir(dir) {
+  if (!fs.existsSync(dir)) {
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  }
+  if (process.platform !== 'win32') {
+    try { fs.chmodSync(dir, 0o700); } catch {}
+  }
+}
+
 /**
  * Locates the transcript file for a conversation
  * @param {string} [convId]
@@ -75,17 +100,28 @@ export function formatCompactNumber(num) {
  * @returns {string|null}
  */
 export function resolveTranscriptPath(convId, customPath) {
-  if (customPath && fs.existsSync(customPath)) {
-    return customPath;
+  if (customPath) {
+    return fs.existsSync(customPath) ? customPath : null;
   }
 
-  const appDataDir = process.env.ANTIGRAVITY_APP_DATA_DIR || 
-    path.join(os.homedir(), '.gemini', 'antigravity');
-  const targetConvId = convId || process.env.ANTIGRAVITY_CONVERSATION_ID;
+  const appDataDir = getAppDataDir();
+  const explicitConvId = typeof convId === 'string' ? convId.trim() : '';
+  const envConvId = typeof process.env.ANTIGRAVITY_CONVERSATION_ID === 'string'
+    ? process.env.ANTIGRAVITY_CONVERSATION_ID.trim()
+    : '';
+  const targetConvId = explicitConvId || envConvId;
 
   if (targetConvId) {
+    if (
+      targetConvId === '.' ||
+      targetConvId === '..' ||
+      targetConvId.includes('..') ||
+      !/^[a-zA-Z0-9_.-]+$/.test(targetConvId)
+    ) {
+      return null;
+    }
     const candidate = path.join(appDataDir, 'brain', targetConvId, '.system_generated', 'logs', 'transcript.jsonl');
-    if (fs.existsSync(candidate)) return candidate;
+    return fs.existsSync(candidate) ? candidate : null;
   }
 
   const brainDir = path.join(appDataDir, 'brain');
@@ -120,6 +156,7 @@ let cachedNativeStats = null;
 let lastNativeScanMs = 0;
 let lastNativeScanDateKey = '';
 let lastNativeIncludesOlder = false;
+let lastNativeAppDataDir = '';
 let lastNativeScanSnapshot = null;
 let inFlightNativeScanPromise = null;
 let inFlightIncludesOlder = false;
@@ -127,8 +164,9 @@ let activeNativeScanSeq = 0;
 let committedNativeScanSeq = 0;
 
 const DISK_INDEX_VERSION = 3;
-const DISK_INDEX_PATH = path.join(os.homedir(), '.gemini', 'antigravity', 'plugin_data', 'agy-context', 'token-index.v1.json');
-let diskIndexLoaded = false;
+const DB_PARSE_CACHE_MAX = 2048;
+const SESSION_PERF_CACHE_MAX = 256;
+let loadedDiskIndexPath = null;
 let diskIndexWriteTimer = null;
 let diskIndexDirty = false;
 let scannedFullHistory = false;
@@ -155,16 +193,67 @@ function setBoundedCache(cacheMap, key, value, maxSize) {
   cacheMap.set(key, value);
 }
 
+function getDbEntryRecencyMs(entry) {
+  if (!entry || typeof entry !== 'object') return 0;
+  const direct = Number(entry.effectiveMtimeMs);
+  if (Number.isFinite(direct) && direct > 0) return direct;
+  if (typeof entry.sig === 'string' && entry.sig) {
+    let maxTs = 0;
+    for (const part of entry.sig.split('|')) {
+      const ts = Number(part.split(':')[0]);
+      if (Number.isFinite(ts) && ts > maxTs) maxTs = ts;
+    }
+    if (maxTs > 0) return maxTs;
+  }
+  if (Array.isArray(entry.events) && entry.events.length > 0) {
+    let maxEv = 0;
+    for (const ev of entry.events) {
+      const ts = Number(ev?.timestamp_seconds) || 0;
+      if (ts > maxEv) maxEv = ts;
+    }
+    if (maxEv > 0) return maxEv * 1000;
+  }
+  return 0;
+}
+
 function invalidateSessionCostMapCache() {
   cachedSessionCostMap = null;
   cachedSessionCostMapVersion = -1;
   cachedSessionCostMapPricingVersion = -1;
 }
 
+function insertDbParseCacheBounded(dbPath, entry) {
+  if (dbParseCache.has(dbPath)) {
+    dbParseCache.set(dbPath, entry);
+    return true;
+  }
+  if (dbParseCache.size < DB_PARSE_CACHE_MAX) {
+    dbParseCache.set(dbPath, entry);
+    return true;
+  }
+  const newRecency = getDbEntryRecencyMs(entry);
+  let oldestKey = null;
+  let oldestRecency = Infinity;
+  for (const [k, v] of dbParseCache.entries()) {
+    const r = getDbEntryRecencyMs(v);
+    if (r < oldestRecency) {
+      oldestRecency = r;
+      oldestKey = k;
+    }
+  }
+  if (oldestKey !== null && (newRecency >= oldestRecency || oldestRecency === 0)) {
+    dbParseCache.delete(oldestKey);
+    dbParseCache.set(dbPath, entry);
+    return true;
+  }
+  return false;
+}
+
 function setDbParseCacheEntry(dbPath, entry) {
-  setBoundedCache(dbParseCache, dbPath, entry, 512);
+  const stored = insertDbParseCacheBounded(dbPath, entry);
   dbParseCacheVersion += 1;
   invalidateSessionCostMapCache();
+  return stored;
 }
 
 function deleteDbParseCacheEntry(dbPath) {
@@ -272,45 +361,81 @@ export const DEFAULT_MODEL_PRICING = {
   'anthropic/claude-opus-5.5': { input: 4.00, output: 20.00, cached: 0.20 }
 };
 
+function normalizePricingRate(rawRate) {
+  if (!rawRate || typeof rawRate !== 'object') return null;
+  const inp = Number(rawRate.input);
+  const out = Number(rawRate.output);
+  const cac = Number(rawRate.cached);
+  const res = {
+    input: Number.isFinite(inp) && inp >= 0 ? inp : 0,
+    output: Number.isFinite(out) && out >= 0 ? out : 0,
+    cached: Number.isFinite(cac) && cac >= 0 ? cac : 0
+  };
+  if (rawRate.cacheCreation !== undefined) {
+    const cc = Number(rawRate.cacheCreation);
+    if (Number.isFinite(cc) && cc >= 0) {
+      res.cacheCreation = cc;
+    }
+  }
+  return res;
+}
+
 /**
- * Loads user custom pricing config from ~/.gemini/antigravity/pricing_config.json
+ * Loads user custom pricing config from <APP_DATA_DIR>/pricing_config.json
  * Supports user-defined overrides while keeping official defaults as fallback.
  * @returns {object}
  */
 function loadPricingState() {
   const now = Date.now();
-  if (cachedPricingState && (now - cachedPricingState.checkedAt < 5000)) {
+  const customConfigPath = path.join(getAppDataDir(), 'pricing_config.json');
+  if (
+    cachedPricingState &&
+    cachedPricingState.configPath === customConfigPath &&
+    (now - cachedPricingState.checkedAt < 5000)
+  ) {
     return cachedPricingState;
   }
-  const customConfigPath = path.join(os.homedir(), '.gemini', 'antigravity', 'pricing_config.json');
   let mtimeMs = -1;
   try {
     mtimeMs = fs.statSync(customConfigPath).mtimeMs;
   } catch {}
-  if (cachedPricingState && cachedPricingState.mtimeMs === mtimeMs) {
+  if (
+    cachedPricingState &&
+    cachedPricingState.configPath === customConfigPath &&
+    cachedPricingState.mtimeMs === mtimeMs
+  ) {
     cachedPricingState.checkedAt = now;
     return cachedPricingState;
   }
-  let customRates = {};
+  const normalizedCustom = {};
+  const customOnly = {};
   if (mtimeMs >= 0) {
     try {
       const parsed = JSON.parse(fs.readFileSync(customConfigPath, 'utf8'));
-      if (parsed && typeof parsed.rates === 'object') {
-        customRates = parsed.rates;
+      if (parsed && typeof parsed.rates === 'object' && parsed.rates !== null) {
+        for (const [k, rawRate] of Object.entries(parsed.rates)) {
+          const norm = normalizePricingRate(rawRate);
+          if (!norm) continue;
+          const lowerKey = k.toLowerCase().trim();
+          if (!lowerKey) continue;
+          normalizedCustom[k] = norm;
+          customOnly[lowerKey] = norm;
+        }
       }
     } catch (e) {}
   }
-  const merged = { ...DEFAULT_MODEL_PRICING, ...customRates };
-  const customOnly = {};
-  for (const [k, pRate] of Object.entries(merged)) {
-    if (!Object.prototype.hasOwnProperty.call(DEFAULT_MODEL_PRICING, k) || DEFAULT_MODEL_PRICING[k] !== pRate) {
-      customOnly[k.toLowerCase().trim()] = pRate;
-    }
-  }
+  const merged = { ...DEFAULT_MODEL_PRICING, ...normalizedCustom };
   modelPricingCache.clear();
   pricingStateVersion += 1;
   invalidateSessionCostMapCache();
-  cachedPricingState = { checkedAt: now, mtimeMs, merged, customOnly, version: pricingStateVersion };
+  cachedPricingState = {
+    checkedAt: now,
+    configPath: customConfigPath,
+    mtimeMs,
+    merged,
+    customOnly,
+    version: pricingStateVersion
+  };
   return cachedPricingState;
 }
 
@@ -353,19 +478,23 @@ export function getModelPricing(modelName) {
     return modelPricingCache.get(lower);
   }
 
-  // Explicitly ignore deprecated / discontinued models
+  // 1. User custom overrides take priority BEFORE deprecated model filtering
+  let matched = matchPricingFromTable(lower, pricingState.customOnly);
+  if (matched) {
+    setBoundedCache(modelPricingCache, lower, matched, 128);
+    return matched;
+  }
+
+  // Explicitly ignore deprecated / discontinued models (when not overridden by user config)
   if (lower.includes('1.5') || lower.includes('gemini-3-flash') || lower.includes('gemini 3 flash') || lower.includes('3.5') || lower.includes('3-5')) {
     setBoundedCache(modelPricingCache, lower, null, 128);
     return null;
   }
 
-  // 1. User custom rates take priority, then default pricing table (exact -> longest substring)
-  let matched = matchPricingFromTable(lower, pricingState.customOnly);
-  if (!matched) {
-    matched = matchPricingFromTable(lower, DEFAULT_MODEL_PRICING);
-  }
+  // 2. Default pricing table (exact -> longest substring)
+  matched = matchPricingFromTable(lower, DEFAULT_MODEL_PRICING);
 
-  // 2. Heuristic fallback rules for active model variants (including Orchestrator labels)
+  // 3. Heuristic fallback rules for active model variants (including Orchestrator labels)
   if (!matched) {
     for (const rule of HEURISTIC_PRICING_RULES) {
       if (rule.match(lower)) {
@@ -375,8 +504,9 @@ export function getModelPricing(modelName) {
     }
   }
 
-  setBoundedCache(modelPricingCache, lower, matched || null, 128);
-  return matched || null;
+  const normalized = matched ? normalizePricingRate(matched) : null;
+  setBoundedCache(modelPricingCache, lower, normalized, 128);
+  return normalized;
 }
 
 /**
@@ -509,12 +639,23 @@ function getDbFileSignature(dbPath) {
 }
 
 function loadDiskTokenIndex() {
-  if (diskIndexLoaded) return;
-  diskIndexLoaded = true;
-  if (!fs.existsSync(DISK_INDEX_PATH)) return;
+  const diskIndexPath = getDiskIndexPath();
+  if (loadedDiskIndexPath === diskIndexPath) return;
+  if (loadedDiskIndexPath !== null && loadedDiskIndexPath !== diskIndexPath) {
+    dbParseCache.clear();
+    dbParseCacheVersion += 1;
+    invalidateSessionCostMapCache();
+    lastNativeScanSnapshot = null;
+    cachedNativeStats = null;
+    scannedFullHistory = false;
+    lastNativeIncludesOlder = false;
+  }
+  loadedDiskIndexPath = diskIndexPath;
+  if (!fs.existsSync(diskIndexPath)) return;
   try {
-    const parsed = JSON.parse(fs.readFileSync(DISK_INDEX_PATH, 'utf8'));
+    const parsed = JSON.parse(fs.readFileSync(diskIndexPath, 'utf8'));
     if (!parsed || parsed.version !== DISK_INDEX_VERSION || !parsed.dbs || typeof parsed.dbs !== 'object') return;
+    const entriesToInsert = [];
     for (const [dbPath, item] of Object.entries(parsed.dbs)) {
       if (!item || typeof item !== 'object' || !item.sig) continue;
       const events = Array.isArray(item.events)
@@ -537,15 +678,25 @@ function loadDiskTokenIndex() {
           }))
         : [];
       const stepRecords = Array.isArray(item.stepRecords)
-        ? item.stepRecords.map(sr => ({ ts: sr[0] || null, textComplete: Boolean(sr[1]) }))
+        ? item.stepRecords.map((sr, idxPos) => ({
+            idx: sr[3] !== undefined ? Number(sr[3]) : idxPos,
+            ts: sr[0] || null,
+            textComplete: Boolean(sr[1]),
+            pending: Boolean(sr[2])
+          }))
         : [];
-      setDbParseCacheEntry(dbPath, {
+      const entry = {
         sig: item.sig,
+        effectiveMtimeMs: Number(item.effectiveMtimeMs || 0) || getDbEntryRecencyMs({ sig: item.sig, events }),
         archivedCount: Number(item.archivedCount || 0),
+        archivedSig: item.archivedSig !== undefined ? String(item.archivedSig) : undefined,
         lastGenIdx: item.lastGenIdx !== undefined ? Number(item.lastGenIdx) : -1,
         genRowCount: Number(item.genRowCount || 0),
+        genTotalBytes: item.genTotalBytes !== undefined ? Number(item.genTotalBytes) : undefined,
         lastStepIdx: item.lastStepIdx !== undefined ? Number(item.lastStepIdx) : -1,
         stepCount: Number(item.stepCount !== undefined ? item.stepCount : stepRecords.length),
+        stepStatusSum: item.stepStatusSum !== undefined ? Number(item.stepStatusSum) : undefined,
+        stepPayloadBytes: item.stepPayloadBytes !== undefined ? Number(item.stepPayloadBytes) : undefined,
         lastStepPending: Boolean(item.lastStepPending),
         stepRecords,
         events,
@@ -553,7 +704,17 @@ function loadDiskTokenIndex() {
         totalGenerations: Number(item.totalGenerations || 0),
         skippedLarge: Number(item.skippedLarge || 0),
         hasPerfScan: Boolean(item.hasPerfScan)
-      });
+      };
+      entriesToInsert.push([dbPath, entry]);
+    }
+    // Keep newest DB entries prioritized within DB_PARSE_CACHE_MAX
+    entriesToInsert.sort((a, b) => getDbEntryRecencyMs(b[1]) - getDbEntryRecencyMs(a[1]));
+    for (const [dbPath, entry] of entriesToInsert.slice(0, DB_PARSE_CACHE_MAX)) {
+      dbParseCache.set(dbPath, entry);
+    }
+    if (entriesToInsert.length > 0) {
+      dbParseCacheVersion += 1;
+      invalidateSessionCostMapCache();
     }
   } catch (err) {
     console.warn('[agy-context] Failed to load disk token index:', err.message);
@@ -563,23 +724,32 @@ function loadDiskTokenIndex() {
 export function flushDiskTokenIndexSync() {
   if (!diskIndexDirty) return;
   diskIndexDirty = false;
-  const tmpPath = `${DISK_INDEX_PATH}.tmp.${process.pid}.${Date.now()}`;
+  const diskIndexPath = getDiskIndexPath();
+  const tmpPath = `${diskIndexPath}.tmp.${process.pid}.${Date.now()}`;
   try {
-    const dir = path.dirname(DISK_INDEX_PATH);
-    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+    const dir = path.dirname(diskIndexPath);
+    ensurePrivateDir(dir);
     const sampleCutoffSec = Math.floor(Date.now() / 1000) - 8 * 24 * 3600;
     const dbsObj = {};
-    for (const [dbPath, entry] of dbParseCache.entries()) {
+    const sortedEntries = Array.from(dbParseCache.entries())
+      .sort((a, b) => getDbEntryRecencyMs(b[1]) - getDbEntryRecencyMs(a[1]))
+      .slice(0, DB_PARSE_CACHE_MAX);
+    for (const [dbPath, entry] of sortedEntries) {
       const prunedSamples = (entry.samples || []).filter(s => s.timestamp >= sampleCutoffSec);
       dbsObj[dbPath] = {
         sig: entry.sig,
+        effectiveMtimeMs: getDbEntryRecencyMs(entry),
         archivedCount: entry.archivedCount,
+        ...(entry.archivedSig !== undefined ? { archivedSig: entry.archivedSig } : {}),
         lastGenIdx: entry.lastGenIdx ?? -1,
         genRowCount: entry.genRowCount ?? 0,
+        ...(entry.genTotalBytes !== undefined ? { genTotalBytes: entry.genTotalBytes } : {}),
         lastStepIdx: entry.lastStepIdx ?? -1,
         stepCount: entry.stepCount ?? (entry.stepRecords ? entry.stepRecords.length : 0),
+        ...(entry.stepStatusSum !== undefined ? { stepStatusSum: entry.stepStatusSum } : {}),
+        ...(entry.stepPayloadBytes !== undefined ? { stepPayloadBytes: entry.stepPayloadBytes } : {}),
         lastStepPending: Boolean(entry.lastStepPending),
-        stepRecords: (entry.stepRecords || []).map(sr => [sr.ts || 0, sr.textComplete ? 1 : 0]),
+        stepRecords: (entry.stepRecords || []).map(sr => [sr.ts || 0, sr.textComplete ? 1 : 0, sr.pending ? 1 : 0, sr.idx ?? -1]),
         events: (entry.events || []).map(e => [
           e.timestamp_seconds,
           e.model,
@@ -603,8 +773,11 @@ export function flushDiskTokenIndexSync() {
       version: DISK_INDEX_VERSION,
       updatedAt: new Date().toISOString(),
       dbs: dbsObj
-    }), 'utf8');
-    fs.renameSync(tmpPath, DISK_INDEX_PATH);
+    }), { encoding: 'utf8', mode: 0o600 });
+    fs.renameSync(tmpPath, diskIndexPath);
+    if (process.platform !== 'win32') {
+      try { fs.chmodSync(diskIndexPath, 0o600); } catch {}
+    }
   } catch (err) {
     if (fs.existsSync(tmpPath)) {
       try { fs.unlinkSync(tmpPath); } catch {}
@@ -684,19 +857,104 @@ function querySqliteAsync(dbPath, sql, timeout = 8000) {
   });
 }
 
-function parseStepsAndGenRows(stepsRows, genRows, { useRawBlob, source, archivedIds, existingStepRecords = [], startOrdinal = 0, existingLastStepIdx = -1, replaceLastStep = false }) {
+function getArchivedIdsSignature(archivedIds) {
+  if (!archivedIds || archivedIds.size === 0) return '';
+  return Array.from(archivedIds).sort((a, b) => a - b).join(',');
+}
+
+function extractWrappedAndTimestamp(buf, useRawBlob) {
+  if (!buf) return { wrapped: null, embTs: null };
+  const raw = useRawBlob ? buf : Buffer.from(buf, 'hex');
+  const wrapped = getBytesField(1, raw);
+  if (!wrapped) return { wrapped: null, embTs: null };
+  const timing = getBytesField(9, wrapped);
+  const t4 = timing ? getBytesField(4, timing) : null;
+  const embTs = t4 ? getVarintField(1, t4) : null;
+  return {
+    wrapped,
+    embTs: (embTs && embTs > 0) ? embTs : null
+  };
+}
+
+function findBestStepMatch(stepRecords, genIdx, embTs, cursorState, nextGenMeta = null) {
+  const start = cursorState.stepCursor;
+  if (start >= stepRecords.length) return null;
+
+  // 1. Primary: timestamp tolerance match (<= 120s) among unconsumed steps
+  if (embTs && embTs > 0) {
+    let bestIdx = -1;
+    let bestDiff = Infinity;
+    for (let j = start; j < stepRecords.length; j++) {
+      const s = stepRecords[j];
+      if (!s.ts || s.ts <= 0) continue;
+      const diff = Math.abs(s.ts - embTs);
+      if (diff <= 120) {
+        if (
+          diff < bestDiff ||
+          (diff === bestDiff && s.idx === genIdx && stepRecords[bestIdx]?.idx !== genIdx)
+        ) {
+          bestDiff = diff;
+          bestIdx = j;
+        }
+      } else if (s.ts > embTs + 120 && bestIdx >= 0) {
+        break;
+      }
+    }
+    if (bestIdx >= 0) {
+      if (nextGenMeta && nextGenMeta.embTs && nextGenMeta.embTs > 0) {
+        const nextDiff = Math.abs((stepRecords[bestIdx].ts || 0) - nextGenMeta.embTs);
+        const hasLaterStepForNext = (bestIdx + 1) < stepRecords.length &&
+          stepRecords[bestIdx + 1].ts > 0 &&
+          Math.abs(stepRecords[bestIdx + 1].ts - nextGenMeta.embTs) <= nextDiff;
+        if (nextDiff < bestDiff && !hasLaterStepForNext) {
+          return null;
+        }
+      }
+      cursorState.stepCursor = bestIdx + 1;
+      return stepRecords[bestIdx];
+    }
+  }
+
+  // 2. Fallback: exact step idx match when timestamps are absent/missing or outside tight tolerance
+  for (let j = start; j < stepRecords.length; j++) {
+    const s = stepRecords[j];
+    if (s.idx === genIdx) {
+      if (!embTs || !s.ts || Math.abs(s.ts - embTs) <= 600) {
+        cursorState.stepCursor = j + 1;
+        return s;
+      }
+    }
+  }
+
+  // 3. Fallback when embTs is missing or steps lack timestamps: monotone cursor
+  if (!embTs || !stepRecords[start].ts) {
+    const s = stepRecords[start];
+    cursorState.stepCursor = start + 1;
+    return s;
+  }
+
+  return null;
+}
+
+const TAIL_PENDING_STEP_WINDOW = 5;
+
+function parseStepsAndGenRows(stepsRows, genRows, { useRawBlob, source, archivedIds, existingStepRecords = [], startStepCursor = 0, existingLastStepIdx = -1, replaceLastStep = false }) {
   const stepRecords = existingStepRecords.slice();
   if (replaceLastStep && stepRecords.length > 0 && stepsRows.length > 0) {
     stepRecords.pop();
   }
 
   let maxStepIdx = existingLastStepIdx;
-  let lastStepPending = false;
+  let stepStatusSumDelta = 0;
+  let stepPayloadBytesDelta = 0;
   for (const r of stepsRows) {
-    if (r.idx !== undefined && r.idx !== null) {
-      const sIdx = Number(r.idx);
-      if (sIdx > maxStepIdx) maxStepIdx = sIdx;
-    }
+    const sIdx = (r.idx !== undefined && r.idx !== null) ? Number(r.idx) : stepRecords.length;
+    if (sIdx > maxStepIdx) maxStepIdx = sIdx;
+    const statusNum = Number(r.status);
+    stepStatusSumDelta += Number.isFinite(statusNum) ? statusNum : 0;
+    const plen = Number(r.plen ?? (r.p ? (useRawBlob ? r.p.length : Math.floor(r.p.length / 2)) : 0));
+    stepPayloadBytesDelta += Number.isFinite(plen) ? plen : 0;
+
     let ts = null;
     if (r.m) {
       const metaBuf = useRawBlob ? r.m : Buffer.from(r.m, 'hex');
@@ -707,8 +965,22 @@ function parseStepsAndGenRows(stepsRows, genRows, { useRawBlob, source, archived
       }
     }
     const textComplete = r.p ? isTextCompleteStep(r.status, r.p) : false;
-    lastStepPending = Number(r.status) !== 3;
-    stepRecords.push({ ts, textComplete });
+    const pending = statusNum !== 3;
+    stepRecords.push({ idx: sIdx, ts, textComplete, pending });
+  }
+
+  const lastStepPending = stepRecords.slice(-TAIL_PENDING_STEP_WINDOW).some(s => Boolean(s.pending));
+
+  const decodedGenItems = [];
+  let genTotalBytesDelta = 0;
+  for (const r of genRows) {
+    const genIdx = Number(r.idx);
+    const blobSize = Number(r.len || 0);
+    genTotalBytesDelta += Number.isFinite(blobSize) ? blobSize : 0;
+    const rawPayload = useRawBlob ? r.data : r.h;
+    const oversized = blobSize > 64 * 1024 * 1024 || !rawPayload;
+    const { wrapped, embTs } = oversized ? { wrapped: null, embTs: null } : extractWrappedAndTimestamp(rawPayload, useRawBlob);
+    decodedGenItems.push({ genIdx, oversized, wrapped, embTs });
   }
 
   const events = [];
@@ -716,27 +988,25 @@ function parseStepsAndGenRows(stepsRows, genRows, { useRawBlob, source, archived
   let dbGenerations = 0;
   let dbSkippedLarge = 0;
   let maxGenIdx = -1;
-  let ordinal = startOrdinal;
+  const cursorState = { stepCursor: Math.min(Math.max(0, startStepCursor), stepRecords.length) };
 
-  for (const r of genRows) {
-    const curOrdinal = ordinal++;
-    const genIdx = Number(r.idx);
+  for (let i = 0; i < decodedGenItems.length; i++) {
+    const item = decodedGenItems[i];
+    const nextItem = i + 1 < decodedGenItems.length ? decodedGenItems[i + 1] : null;
+    const { genIdx, oversized, wrapped, embTs } = item;
     if (genIdx > maxGenIdx) maxGenIdx = genIdx;
     const isArchived = archivedIds && archivedIds.has(genIdx);
     if (!isArchived) dbGenerations++;
 
-    const blobSize = Number(r.len || 0);
-    const rawPayload = useRawBlob ? r.data : r.h;
-    if (blobSize > 64 * 1024 * 1024 || !rawPayload) {
+    if (oversized) {
       if (!isArchived) dbSkippedLarge++;
       continue;
     }
 
-    const buf = useRawBlob ? rawPayload : Buffer.from(rawPayload, 'hex');
-    const stepTs = curOrdinal < stepRecords.length ? stepRecords[curOrdinal].ts : null;
-    const isComplete = curOrdinal < stepRecords.length ? stepRecords[curOrdinal].textComplete : false;
+    const matchedStep = findBestStepMatch(stepRecords, genIdx, embTs, cursorState, nextItem);
+    const stepTs = matchedStep ? matchedStep.ts : null;
+    const isComplete = matchedStep ? matchedStep.textComplete : false;
 
-    const wrapped = getBytesField(1, buf);
     if (!wrapped) continue;
 
     // Performance Sample
@@ -775,10 +1045,7 @@ function parseStepsAndGenRows(stepsRows, genRows, { useRawBlob, source, archived
       const modelId = getStringField(19, wrapped);
       const label = getStringField(21, wrapped);
       if (generated) {
-        const timing = getBytesField(9, wrapped);
-        const t4 = timing ? getBytesField(4, timing) : null;
-        const embTs = t4 ? getVarintField(1, t4) : null;
-        const ts = (embTs && embTs > 0) ? embTs : stepTs;
+        const ts = embTs || stepTs;
         if (ts && ts > 0) {
           events.push({
             model: modelId || label || '未知模型',
@@ -801,21 +1068,29 @@ function parseStepsAndGenRows(stepsRows, genRows, { useRawBlob, source, archived
     dbSkippedLarge,
     maxGenIdx,
     maxStepIdx,
-    lastStepPending
+    lastStepPending,
+    genTotalBytesDelta,
+    stepStatusSumDelta,
+    stepPayloadBytesDelta
   };
 }
 
-function buildScannedDbEntry(parsed, genRowCount, archivedCount, needPerfSamples) {
+function buildScannedDbEntry(parsed, genRowCount, archivedCount, archivedSig, needPerfSamples) {
   return {
     ok: true,
     unchanged: false,
     entry: {
       sig: '',
+      effectiveMtimeMs: 0,
       archivedCount,
+      archivedSig,
       lastGenIdx: parsed.maxGenIdx,
       genRowCount,
+      genTotalBytes: parsed.genTotalBytesDelta,
       lastStepIdx: parsed.maxStepIdx,
       stepCount: parsed.stepRecords.length,
+      stepStatusSum: parsed.stepStatusSumDelta,
+      stepPayloadBytes: parsed.stepPayloadBytesDelta,
       lastStepPending: parsed.lastStepPending,
       stepRecords: parsed.stepRecords,
       events: parsed.events,
@@ -831,12 +1106,13 @@ function getCliDbScanContext(dbPath, archivedIds, needPerfSamples) {
   const parentDir = path.dirname(path.dirname(dbPath));
   const source = path.basename(parentDir) || 'antigravity';
   const archivedCount = archivedIds ? archivedIds.size : 0;
+  const archivedSig = getArchivedIdsSignature(archivedIds);
   const payloadColCli = needPerfSamples
     ? 'CASE WHEN length(step_payload) <= 1048576 THEN hex(step_payload) ELSE NULL END as p'
     : 'NULL as p';
-  const stepsSql = `SELECT idx, CASE WHEN length(metadata) <= 65536 THEN hex(metadata) ELSE NULL END as m, status, ${payloadColCli} FROM steps WHERE step_type = 15 ORDER BY idx`;
+  const stepsSql = `SELECT idx, CASE WHEN length(metadata) <= 65536 THEN hex(metadata) ELSE NULL END as m, status, ${payloadColCli}, COALESCE(length(step_payload), 0) as plen FROM steps WHERE step_type = 15 ORDER BY idx`;
   const genSql = 'SELECT idx, hex(data) as h, length(data) as len FROM gen_metadata WHERE data IS NOT NULL ORDER BY idx';
-  return { source, archivedCount, stepsSql, genSql };
+  return { source, archivedCount, archivedSig, stepsSql, genSql };
 }
 
 function scanSingleConversationDb(dbPath, archivedIds, { needPerfSamples = false, cachedDb = null } = {}) {
@@ -844,6 +1120,7 @@ function scanSingleConversationDb(dbPath, archivedIds, { needPerfSamples = false
   const source = path.basename(parentDir) || 'antigravity';
 
   const archivedCount = archivedIds ? archivedIds.size : 0;
+  const archivedSig = getArchivedIdsSignature(archivedIds);
   const payloadColJs = needPerfSamples
     ? 'CASE WHEN length(step_payload) <= 1048576 THEN step_payload ELSE NULL END as p'
     : 'NULL as p';
@@ -853,29 +1130,43 @@ function scanSingleConversationDb(dbPath, archivedIds, { needPerfSamples = false
     try {
       db = new DatabaseSync(dbPath, { readOnly: true, timeout: 5000 });
 
-      // Incremental append-only fast path when last turn's step had already finished
+      // Incremental append-only fast path when recent tail steps finished and archived IDs + prefix sums match
       if (
         cachedDb &&
         !cachedDb.lastStepPending &&
         cachedDb.archivedCount === archivedCount &&
+        cachedDb.archivedSig === archivedSig &&
+        cachedDb.genTotalBytes !== undefined &&
+        cachedDb.stepStatusSum !== undefined &&
+        cachedDb.stepPayloadBytes !== undefined &&
         cachedDb.lastGenIdx !== undefined &&
         cachedDb.lastGenIdx >= 0 &&
         (!needPerfSamples || cachedDb.hasPerfScan)
       ) {
-        const genStat = db.prepare('SELECT MAX(idx) as maxIdx, COUNT(*) as cnt FROM gen_metadata WHERE data IS NOT NULL').get();
-        const stepStat = db.prepare('SELECT MAX(idx) as maxIdx, COUNT(*) as cnt FROM steps WHERE step_type = 15').get();
+        const genStat = db.prepare(
+          'SELECT MAX(idx) as maxIdx, COUNT(*) as cnt, COALESCE(SUM(length(data)), 0) as totalBytes FROM gen_metadata WHERE data IS NOT NULL'
+        ).get();
+        const stepStat = db.prepare(
+          'SELECT MAX(idx) as maxIdx, COUNT(*) as cnt, COALESCE(SUM(status), 0) as statusSum, COALESCE(SUM(length(step_payload)), 0) as payloadBytes FROM steps WHERE step_type = 15'
+        ).get();
         const curMaxIdx = genStat && genStat.maxIdx !== null ? Number(genStat.maxIdx) : -1;
         const curCnt = genStat ? Number(genStat.cnt || 0) : 0;
+        const curTotalBytes = genStat ? Number(genStat.totalBytes || 0) : 0;
         const curStepMaxIdx = stepStat && stepStat.maxIdx !== null ? Number(stepStat.maxIdx) : -1;
         const curStepCnt = stepStat ? Number(stepStat.cnt || 0) : 0;
+        const curStepStatusSum = stepStat ? Number(stepStat.statusSum || 0) : 0;
+        const curStepPayloadBytes = stepStat ? Number(stepStat.payloadBytes || 0) : 0;
         const prevStepCount = cachedDb.stepCount ?? (cachedDb.stepRecords ? cachedDb.stepRecords.length : 0);
         const prevStepMaxIdx = cachedDb.lastStepIdx ?? -1;
 
         if (
           curCnt === cachedDb.genRowCount &&
           curMaxIdx === cachedDb.lastGenIdx &&
+          curTotalBytes === cachedDb.genTotalBytes &&
           curStepCnt === prevStepCount &&
-          curStepMaxIdx === prevStepMaxIdx
+          curStepMaxIdx === prevStepMaxIdx &&
+          curStepStatusSum === cachedDb.stepStatusSum &&
+          curStepPayloadBytes === cachedDb.stepPayloadBytes
         ) {
           return { ok: true, unchanged: true, entry: cachedDb };
         }
@@ -883,47 +1174,71 @@ function scanSingleConversationDb(dbPath, archivedIds, { needPerfSamples = false
         if (
           curCnt >= cachedDb.genRowCount &&
           curMaxIdx >= cachedDb.lastGenIdx &&
+          curTotalBytes >= cachedDb.genTotalBytes &&
           curStepCnt >= prevStepCount &&
           curStepMaxIdx >= prevStepMaxIdx
         ) {
-          const incSteps = db.prepare(
-            `SELECT idx, CASE WHEN length(metadata) <= 65536 THEN metadata ELSE NULL END as m, status, ${payloadColJs} FROM steps WHERE step_type = 15 AND idx > ? ORDER BY idx`
-          ).all(prevStepMaxIdx);
-          const incGen = db.prepare(
-            'SELECT idx, data, length(data) as len FROM gen_metadata WHERE data IS NOT NULL AND idx > ? ORDER BY idx'
-          ).all(cachedDb.lastGenIdx);
+          const genPrefix = db.prepare(
+            'SELECT COUNT(*) as cnt, COALESCE(SUM(length(data)), 0) as totalBytes FROM gen_metadata WHERE data IS NOT NULL AND idx <= ?'
+          ).get(cachedDb.lastGenIdx);
+          const stepPrefix = prevStepMaxIdx >= 0
+            ? db.prepare(
+                'SELECT COUNT(*) as cnt, COALESCE(SUM(status), 0) as statusSum, COALESCE(SUM(length(step_payload)), 0) as payloadBytes FROM steps WHERE step_type = 15 AND idx <= ?'
+              ).get(prevStepMaxIdx)
+            : { cnt: 0, statusSum: 0, payloadBytes: 0 };
 
-          const delta = parseStepsAndGenRows(incSteps, incGen, {
-            useRawBlob: true,
-            source,
-            archivedIds,
-            existingStepRecords: cachedDb.stepRecords || [],
-            startOrdinal: cachedDb.genRowCount,
-            existingLastStepIdx: prevStepMaxIdx,
-            replaceLastStep: false
-          });
+          const prefixIntact =
+            Number(genPrefix?.cnt || 0) === cachedDb.genRowCount &&
+            Number(genPrefix?.totalBytes || 0) === cachedDb.genTotalBytes &&
+            Number(stepPrefix?.cnt || 0) === prevStepCount &&
+            Number(stepPrefix?.statusSum || 0) === cachedDb.stepStatusSum &&
+            Number(stepPrefix?.payloadBytes || 0) === cachedDb.stepPayloadBytes;
 
-          const mergedEntry = {
-            sig: '',
-            archivedCount,
-            lastGenIdx: delta.maxGenIdx >= 0 ? delta.maxGenIdx : cachedDb.lastGenIdx,
-            genRowCount: cachedDb.genRowCount + incGen.length,
-            lastStepIdx: delta.maxStepIdx,
-            stepCount: delta.stepRecords.length,
-            lastStepPending: delta.lastStepPending,
-            stepRecords: delta.stepRecords,
-            events: cachedDb.events.concat(delta.events),
-            samples: cachedDb.samples.concat(delta.samples),
-            totalGenerations: cachedDb.totalGenerations + delta.dbGenerations,
-            skippedLarge: cachedDb.skippedLarge + delta.dbSkippedLarge,
-            hasPerfScan: Boolean(cachedDb.hasPerfScan || needPerfSamples)
-          };
-          return { ok: true, unchanged: false, entry: mergedEntry };
+          if (prefixIntact) {
+            const incSteps = db.prepare(
+              `SELECT idx, CASE WHEN length(metadata) <= 65536 THEN metadata ELSE NULL END as m, status, ${payloadColJs}, COALESCE(length(step_payload), 0) as plen FROM steps WHERE step_type = 15 AND idx > ? ORDER BY idx`
+            ).all(prevStepMaxIdx);
+            const incGen = db.prepare(
+              'SELECT idx, data, length(data) as len FROM gen_metadata WHERE data IS NOT NULL AND idx > ? ORDER BY idx'
+            ).all(cachedDb.lastGenIdx);
+
+            const delta = parseStepsAndGenRows(incSteps, incGen, {
+              useRawBlob: true,
+              source,
+              archivedIds,
+              existingStepRecords: cachedDb.stepRecords || [],
+              startStepCursor: prevStepCount,
+              existingLastStepIdx: prevStepMaxIdx,
+              replaceLastStep: false
+            });
+
+            const mergedEntry = {
+              sig: '',
+              effectiveMtimeMs: cachedDb.effectiveMtimeMs || 0,
+              archivedCount,
+              archivedSig,
+              lastGenIdx: delta.maxGenIdx >= 0 ? delta.maxGenIdx : cachedDb.lastGenIdx,
+              genRowCount: cachedDb.genRowCount + incGen.length,
+              genTotalBytes: cachedDb.genTotalBytes + delta.genTotalBytesDelta,
+              lastStepIdx: delta.maxStepIdx,
+              stepCount: delta.stepRecords.length,
+              stepStatusSum: cachedDb.stepStatusSum + delta.stepStatusSumDelta,
+              stepPayloadBytes: cachedDb.stepPayloadBytes + delta.stepPayloadBytesDelta,
+              lastStepPending: delta.lastStepPending,
+              stepRecords: delta.stepRecords,
+              events: cachedDb.events.concat(delta.events),
+              samples: cachedDb.samples.concat(delta.samples),
+              totalGenerations: cachedDb.totalGenerations + delta.dbGenerations,
+              skippedLarge: cachedDb.skippedLarge + delta.dbSkippedLarge,
+              hasPerfScan: Boolean(cachedDb.hasPerfScan || needPerfSamples)
+            };
+            return { ok: true, unchanged: false, entry: mergedEntry };
+          }
         }
       }
 
       const stepsRows = db.prepare(
-        `SELECT idx, CASE WHEN length(metadata) <= 65536 THEN metadata ELSE NULL END as m, status, ${payloadColJs} FROM steps WHERE step_type = 15 ORDER BY idx`
+        `SELECT idx, CASE WHEN length(metadata) <= 65536 THEN metadata ELSE NULL END as m, status, ${payloadColJs}, COALESCE(length(step_payload), 0) as plen FROM steps WHERE step_type = 15 ORDER BY idx`
       ).all();
       const genRows = db.prepare(
         'SELECT idx, data, length(data) as len FROM gen_metadata WHERE data IS NOT NULL ORDER BY idx'
@@ -935,7 +1250,7 @@ function scanSingleConversationDb(dbPath, archivedIds, { needPerfSamples = false
         archivedIds
       });
 
-      return buildScannedDbEntry(parsed, genRows.length, archivedCount, needPerfSamples);
+      return buildScannedDbEntry(parsed, genRows.length, archivedCount, archivedSig, needPerfSamples);
     } catch (e) {
       if (e.code === 'ENOENT') throw e;
       return { ok: false };
@@ -968,7 +1283,7 @@ function scanSingleConversationDb(dbPath, archivedIds, { needPerfSamples = false
     archivedIds
   });
 
-  return buildScannedDbEntry(parsed, genRows.length, cli.archivedCount, needPerfSamples);
+  return buildScannedDbEntry(parsed, genRows.length, cli.archivedCount, cli.archivedSig, needPerfSamples);
 }
 
 async function scanSingleConversationDbAsync(dbPath, archivedIds, { needPerfSamples = false, cachedDb = null } = {}) {
@@ -998,30 +1313,47 @@ async function scanSingleConversationDbAsync(dbPath, archivedIds, { needPerfSamp
     archivedIds
   });
 
-  return buildScannedDbEntry(parsed, genRows.length, cli.archivedCount, needPerfSamples);
+  return buildScannedDbEntry(parsed, genRows.length, cli.archivedCount, cli.archivedSig, needPerfSamples);
 }
 
 function prepareNativeScanContext(includeOlderHistory = false) {
   loadDiskTokenIndex();
-  const home = os.homedir();
-  const geminiDir = path.join(home, '.gemini');
+  const appDataOverride = process.env.ANTIGRAVITY_APP_DATA_DIR;
   const rawDbFiles = [];
+  let archivePath;
 
-  if (fs.existsSync(geminiDir)) {
-    try {
-      for (const d of fs.readdirSync(geminiDir)) {
-        if (d.startsWith('antigravity')) {
-          const cDir = path.join(geminiDir, d, 'conversations');
-          if (fs.existsSync(cDir)) {
-            for (const f of fs.readdirSync(cDir)) {
-              if (f.endsWith('.db') && !f.includes('-shm') && !f.includes('-wal')) {
-                rawDbFiles.push(path.join(cDir, f));
+  if (appDataOverride) {
+    const cDir = path.join(appDataOverride, 'conversations');
+    if (fs.existsSync(cDir)) {
+      try {
+        for (const f of fs.readdirSync(cDir)) {
+          if (f.endsWith('.db') && !f.includes('-shm') && !f.includes('-wal')) {
+            rawDbFiles.push(path.join(cDir, f));
+          }
+        }
+      } catch {}
+    }
+    archivePath = path.join(appDataOverride, 'token_usage_archive.db');
+  } else {
+    const home = os.homedir();
+    const geminiDir = path.join(home, '.gemini');
+    if (fs.existsSync(geminiDir)) {
+      try {
+        for (const d of fs.readdirSync(geminiDir)) {
+          if (d.startsWith('antigravity')) {
+            const cDir = path.join(geminiDir, d, 'conversations');
+            if (fs.existsSync(cDir)) {
+              for (const f of fs.readdirSync(cDir)) {
+                if (f.endsWith('.db') && !f.includes('-shm') && !f.includes('-wal')) {
+                  rawDbFiles.push(path.join(cDir, f));
+                }
               }
             }
           }
         }
-      }
-    } catch {}
+      } catch {}
+    }
+    archivePath = path.join(geminiDir, 'antigravity', 'token_usage_archive.db');
   }
 
   const nowMs = Date.now();
@@ -1073,7 +1405,6 @@ function prepareNativeScanContext(includeOlderHistory = false) {
   let skippedLarge = 0;
   let unreadable = 0;
 
-  const archivePath = path.join(geminiDir, 'antigravity', 'token_usage_archive.db');
   const archivedIdsBySourceLower = new Map();
   const archiveSig = getDbFileSignature(archivePath);
   let archiveHit = !archiveSig;
@@ -1207,7 +1538,7 @@ function finalizeNativeScanAggregation(ctx, dbSigsSummary, allDbHits) {
     includeOlderHistory
   } = ctx;
 
-  const globalSig = `${todayKey}||${pricingStateMtime}||${includeOlderHistory ? 'all' : '30d'}||${archiveSig || ''}||${dbSigsSummary.join(';')}`;
+  const globalSig = `${getAppDataDir()}||${todayKey}||${pricingStateMtime}||${includeOlderHistory ? 'all' : '30d'}||${archiveSig || ''}||${dbSigsSummary.join(';')}`;
   if (allDbHits && archiveHit && lastNativeScanSnapshot && lastNativeScanSnapshot.sig === globalSig) {
     return lastNativeScanSnapshot.result;
   }
@@ -1388,9 +1719,21 @@ function prepareDbScanDecision(item, ctx, perfState) {
   ctx.scannedSources.add(sourceKey);
   const archivedIds = ctx.archivedIdsBySourceLower.get(sourceKey.toLowerCase()) || null;
   const archivedCount = archivedIds ? archivedIds.size : 0;
+  const archivedSig = getArchivedIdsSignature(archivedIds);
   const cachedDb = dbSig ? dbParseCache.get(dbPath) : null;
 
-  if (cachedDb && cachedDb.sig === dbSig && cachedDb.archivedCount === archivedCount) {
+  if (
+    cachedDb &&
+    cachedDb.sig === dbSig &&
+    cachedDb.archivedCount === archivedCount &&
+    cachedDb.archivedSig === archivedSig &&
+    cachedDb.genTotalBytes !== undefined &&
+    cachedDb.stepStatusSum !== undefined &&
+    cachedDb.stepPayloadBytes !== undefined
+  ) {
+    if (effectiveMtimeMs > 0 && cachedDb.effectiveMtimeMs !== effectiveMtimeMs) {
+      cachedDb.effectiveMtimeMs = effectiveMtimeMs;
+    }
     ctx.totalGenerationsScanned += cachedDb.totalGenerations;
     ctx.skippedLarge += cachedDb.skippedLarge;
     for (const ev of cachedDb.events) ctx.events.push(ev);
@@ -1400,31 +1743,34 @@ function prepareDbScanDecision(item, ctx, perfState) {
         perfState.recentSampleCount++;
       }
     }
-    return { skip: true, step: { scannedFromDisk: false, dbHit: true, sigEntry: `${dbPath}|${dbSig || ''}|${archivedCount}` } };
+    return { skip: true, step: { scannedFromDisk: false, dbHit: true, sigEntry: `${dbPath}|${dbSig || ''}|${archivedSig}` } };
   }
 
   const isWithinPerfWindow = effectiveMtimeMs === 0 || effectiveMtimeMs >= ctx.perfCutoffMs;
   const needPerfSamples = isWithinPerfWindow && perfState.recentSampleCount < 24;
-  return { skip: false, dbPath, dbSig, archivedIds, archivedCount, cachedDb, needPerfSamples };
+  return { skip: false, dbPath, dbSig, effectiveMtimeMs, archivedIds, archivedCount, archivedSig, cachedDb, needPerfSamples };
 }
 
 function finalizeDbScanDecision(decision, ctx, perfState, scanRes) {
-  const { dbPath, dbSig, archivedCount, cachedDb } = decision;
+  const { dbPath, dbSig, effectiveMtimeMs, archivedSig, cachedDb } = decision;
   if (!scanRes.ok) {
     ctx.unreadable++;
-    return { scannedFromDisk: true, dbHit: false, sigEntry: `${dbPath}|${dbSig || ''}|${archivedCount}` };
+    return { scannedFromDisk: true, dbHit: false, sigEntry: `${dbPath}|${dbSig || ''}|${archivedSig}` };
   }
 
   const entry = scanRes.entry;
   const prevSig = cachedDb?.sig || '';
-  const postDbSig = getDbFileSignature(dbPath) || dbSig || '';
+  const postInfo = getDbFileSignatureAndMtime(dbPath);
+  const postDbSig = postInfo?.sig || dbSig || '';
+  const postMtimeMs = postInfo?.effectiveMtimeMs || effectiveMtimeMs || 0;
 
   if (!scanRes.unchanged && postDbSig) {
     entry.sig = postDbSig;
+    entry.effectiveMtimeMs = postMtimeMs;
     setDbParseCacheEntry(dbPath, entry);
     diskIndexDirty = true;
   } else if (scanRes.unchanged && postDbSig && postDbSig !== prevSig) {
-    setDbParseCacheEntry(dbPath, { ...entry, sig: postDbSig });
+    setDbParseCacheEntry(dbPath, { ...entry, sig: postDbSig, effectiveMtimeMs: postMtimeMs });
     diskIndexDirty = true;
   }
 
@@ -1441,7 +1787,7 @@ function finalizeDbScanDecision(decision, ctx, perfState, scanRes) {
   return {
     scannedFromDisk: !scanRes.unchanged,
     dbHit: Boolean(scanRes.unchanged),
-    sigEntry: `${dbPath}|${postDbSig || ''}|${archivedCount}`
+    sigEntry: `${dbPath}|${postDbSig || ''}|${archivedSig}`
   };
 }
 
@@ -1572,8 +1918,16 @@ function getTodayKey(nowMs = Date.now()) {
 export function runNativeStatsScan(force = false, { includeOlderHistory = false } = {}) {
   const now = Date.now();
   const todayKey = getTodayKey(now);
-  const hasNeededHistory = !includeOlderHistory || lastNativeIncludesOlder || scannedFullHistory;
-  if (!force && cachedNativeStats && hasNeededHistory && (now - lastNativeScanMs < 60000) && lastNativeScanDateKey === todayKey) {
+  const currentAppDir = getAppDataDir();
+  const hasNeededHistory = !includeOlderHistory || lastNativeIncludesOlder;
+  if (
+    !force &&
+    cachedNativeStats &&
+    hasNeededHistory &&
+    lastNativeAppDataDir === currentAppDir &&
+    (now - lastNativeScanMs < 60000) &&
+    lastNativeScanDateKey === todayKey
+  ) {
     return cachedNativeStats;
   }
 
@@ -1600,7 +1954,8 @@ export function runNativeStatsScan(force = false, { includeOlderHistory = false 
       cachedNativeStats = result;
       lastNativeScanMs = Date.now();
       lastNativeScanDateKey = todayKey;
-      lastNativeIncludesOlder = Boolean(includeOlderHistory || scannedFullHistory);
+      lastNativeIncludesOlder = Boolean(includeOlderHistory);
+      lastNativeAppDataDir = currentAppDir;
       return result;
     }
   } catch (err) {
@@ -1611,6 +1966,7 @@ export function runNativeStatsScan(force = false, { includeOlderHistory = false 
 }
 
 async function executeNativeStatsScanAsync({ includeOlderHistory = false, scanSeq = 0 } = {}) {
+  const currentAppDir = getAppDataDir();
   let result = null;
   try {
     result = await scanNativeStatsJsAsync({ includeOlderHistory });
@@ -1630,25 +1986,28 @@ async function executeNativeStatsScanAsync({ includeOlderHistory = false, scanSe
   }
 
   if (result) {
-    const resolvedFull = Boolean(includeOlderHistory || scannedFullHistory);
+    const resolvedFull = Boolean(includeOlderHistory);
+    const sameAppDir = lastNativeAppDataDir === currentAppDir;
     const wouldDowngradeHistory = Boolean(
+      sameAppDir &&
       lastNativeIncludesOlder &&
       !resolvedFull &&
       lastNativeScanDateKey === getTodayKey(Date.now())
     );
-    if (scanSeq >= committedNativeScanSeq && !wouldDowngradeHistory) {
+    if ((!sameAppDir || scanSeq >= committedNativeScanSeq) && !wouldDowngradeHistory) {
       committedNativeScanSeq = scanSeq;
       cachedNativeStats = result;
       lastNativeScanMs = Date.now();
       lastNativeScanDateKey = getTodayKey(lastNativeScanMs);
       lastNativeIncludesOlder = resolvedFull;
+      lastNativeAppDataDir = currentAppDir;
     }
   }
   return result || cachedNativeStats;
 }
 
 function startSharedNativeScan(includeOlderHistory) {
-  const effectiveOlder = Boolean(includeOlderHistory || scannedFullHistory);
+  const effectiveOlder = Boolean(includeOlderHistory);
   const scanSeq = ++activeNativeScanSeq;
   const work = executeNativeStatsScanAsync({ includeOlderHistory: effectiveOlder, scanSeq });
   inFlightNativeScanPromise = work;
@@ -1671,9 +2030,10 @@ function startSharedNativeScan(includeOlderHistory) {
 export async function runNativeStatsScanAsync({ force = false, includeOlderHistory = false } = {}) {
   const now = Date.now();
   const todayKey = getTodayKey(now);
-  const hasNeededHistory = !includeOlderHistory || lastNativeIncludesOlder || scannedFullHistory;
+  const currentAppDir = getAppDataDir();
+  const hasNeededHistory = !includeOlderHistory || lastNativeIncludesOlder;
 
-  if (!force && cachedNativeStats && hasNeededHistory && lastNativeScanDateKey === todayKey) {
+  if (!force && cachedNativeStats && hasNeededHistory && lastNativeAppDataDir === currentAppDir && lastNativeScanDateKey === todayKey) {
     if (now - lastNativeScanMs < 60000) {
       return cachedNativeStats;
     }
@@ -1685,7 +2045,7 @@ export async function runNativeStatsScanAsync({ force = false, includeOlderHisto
     return cachedNativeStats;
   }
 
-  if (!force && inFlightNativeScanPromise && (!includeOlderHistory || inFlightIncludesOlder)) {
+  if (!force && inFlightNativeScanPromise && lastNativeAppDataDir === currentAppDir && (!includeOlderHistory || inFlightIncludesOlder)) {
     return inFlightNativeScanPromise;
   }
 
@@ -1702,9 +2062,10 @@ export async function runNativeStatsScanAsync({ force = false, includeOlderHisto
  * @param {{ includeOlderHistory?: boolean }} [options]
  */
 export async function warmupGlobalTokenIndex({ includeOlderHistory = false } = {}) {
-  const hasNeededHistory = !includeOlderHistory || lastNativeIncludesOlder || scannedFullHistory;
-  if (cachedNativeStats && hasNeededHistory) return cachedNativeStats;
-  if (inFlightNativeScanPromise && (!includeOlderHistory || inFlightIncludesOlder)) {
+  const currentAppDir = getAppDataDir();
+  const hasNeededHistory = !includeOlderHistory || lastNativeIncludesOlder;
+  if (cachedNativeStats && hasNeededHistory && lastNativeAppDataDir === currentAppDir) return cachedNativeStats;
+  if (inFlightNativeScanPromise && lastNativeAppDataDir === currentAppDir && (!includeOlderHistory || inFlightIncludesOlder)) {
     return inFlightNativeScanPromise;
   }
   return runNativeStatsScanAsync({ force: false, includeOlderHistory });
@@ -2205,20 +2566,16 @@ function buildGlobalTokensResponse(raw, range = 'today', options = {}) {
 }
 
 // In-memory cache for Language Server auth to prevent process/network spamming
+const LS_AUTH_POSITIVE_TTL_MS = 300000;
+const LS_AUTH_NEGATIVE_TTL_MS = 10000;
 let cachedLsAuth = null;
+let lastLsAuthMissAt = 0;
+let lastLsAuthEnvSig = '';
+let inFlightLsAuthPromise = null;
+let inFlightLsAuthForce = false;
 
-/**
- * Resolves Antigravity Language Server port and CSRF token
- * Evaluates both the internal Connect-RPC port (HTTP) and Web UI port (HTTPS)
- * @param {boolean} [forceRefresh=false]
- * @returns {Promise<{port: number, csrf: string, protocol: string, candidates: Array}|null>}
- */
-export async function getLanguageServerAuth(forceRefresh = false) {
+async function resolveLanguageServerAuthUncached(envSig) {
   const now = Date.now();
-  if (!forceRefresh && cachedLsAuth && (now - cachedLsAuth.timestamp < 300000)) {
-    return cachedLsAuth;
-  }
-
   const candidates = [];
 
   // 1. Check environment variable candidate (Antigravity Connect-RPC, plain HTTP)
@@ -2229,6 +2586,13 @@ export async function getLanguageServerAuth(forceRefresh = false) {
       const csrf = process.env.ANTIGRAVITY_CSRF_TOKEN || '';
       candidates.push({ port, protocol: 'http', csrf, source: 'env' });
     }
+  }
+
+  if (process.env.AGY_CONTEXT_TEST_MODE === '1' && candidates.length === 0) {
+    lastLsAuthEnvSig = envSig;
+    cachedLsAuth = null;
+    lastLsAuthMissAt = Date.now();
+    return null;
   }
 
   // 2. Resolve Language Server Web UI port from main.log across platforms (HTTPS)
@@ -2274,6 +2638,7 @@ export async function getLanguageServerAuth(forceRefresh = false) {
             const m = data.match(/"csrfToken"\s*:\s*"([^"]+)"/);
             resolve(m ? m[1] : '');
           });
+          res.on('error', () => resolve(''));
         });
         req.on('error', () => resolve(''));
         req.on('timeout', () => { req.destroy(); resolve(''); });
@@ -2288,7 +2653,7 @@ export async function getLanguageServerAuth(forceRefresh = false) {
   if (!anyCsrf) {
     try {
       if (process.platform === 'win32') {
-        const psCmd = 'Get-CimInstance Win32_Process -Filter "Name=\'language_server.exe\'" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty CommandLine -First 1';
+        const psCmd = "Get-CimInstance Win32_Process -Filter \"Name='language_server.exe' OR Name='language_server_windows_x64.exe'\" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty CommandLine -First 1";
         const cmdLine = await new Promise((resolve) => {
           cp.execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', psCmd], {
             timeout: 3000,
@@ -2323,6 +2688,7 @@ export async function getLanguageServerAuth(forceRefresh = false) {
   }
 
   const valid = candidates.filter(c => c.port && c.csrf);
+  lastLsAuthEnvSig = envSig;
   if (valid.length > 0) {
     const primary = valid[0];
     cachedLsAuth = {
@@ -2332,10 +2698,51 @@ export async function getLanguageServerAuth(forceRefresh = false) {
       candidates: valid,
       timestamp: now
     };
+    lastLsAuthMissAt = 0;
     return cachedLsAuth;
   }
 
+  cachedLsAuth = null;
+  lastLsAuthMissAt = Date.now();
   return null;
+}
+
+/**
+ * Resolves Antigravity Language Server port and CSRF token
+ * Evaluates both the internal Connect-RPC port (HTTP) and Web UI port (HTTPS)
+ * Uses single-flight dedup and short negative caching.
+ * @param {boolean} [forceRefresh=false]
+ * @returns {Promise<{port: number, csrf: string, protocol: string, candidates: Array}|null>}
+ */
+export async function getLanguageServerAuth(forceRefresh = false) {
+  const now = Date.now();
+  const envSig = `${process.env.ANTIGRAVITY_LS_ADDRESS || ''}|${process.env.ANTIGRAVITY_CSRF_TOKEN || ''}`;
+  const envChanged = envSig !== lastLsAuthEnvSig;
+
+  if (!forceRefresh && !envChanged) {
+    if (cachedLsAuth && (now - cachedLsAuth.timestamp < LS_AUTH_POSITIVE_TTL_MS)) {
+      return cachedLsAuth;
+    }
+    if (lastLsAuthMissAt > 0 && (now - lastLsAuthMissAt < LS_AUTH_NEGATIVE_TTL_MS)) {
+      return null;
+    }
+  }
+
+  if (inFlightLsAuthPromise && !envChanged && (!forceRefresh || inFlightLsAuthForce)) {
+    return inFlightLsAuthPromise;
+  }
+
+  const work = resolveLanguageServerAuthUncached(envSig);
+  inFlightLsAuthPromise = work;
+  inFlightLsAuthForce = Boolean(forceRefresh);
+  try {
+    return await work;
+  } finally {
+    if (inFlightLsAuthPromise === work) {
+      inFlightLsAuthPromise = null;
+      inFlightLsAuthForce = false;
+    }
+  }
 }
 
 /**
@@ -2351,10 +2758,24 @@ export async function fetchOfficialContextUsage(conversationId) {
 
   const runRequest = (targetAuth) => new Promise((resolve) => {
     let resolved = false;
-    const cleanupAndResolve = (val) => {
+    let timer = null;
+    let streamReq = null;
+    let probeReq = null;
+
+    const cleanupAndResolve = (val, { authoritativeNotFound = false } = {}) => {
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
       if (!resolved) {
         resolved = true;
-        resolve(val);
+        if (streamReq) {
+          try { streamReq.destroy(); } catch {}
+        }
+        if (probeReq) {
+          try { probeReq.destroy(); } catch {}
+        }
+        resolve({ result: val, authoritativeNotFound });
       }
     };
 
@@ -2371,7 +2792,7 @@ export async function fetchOfficialContextUsage(conversationId) {
     jsonBuf.copy(envelope, 5);
 
     const client = targetAuth.protocol === 'https' ? https : http;
-    const req = client.request({
+    streamReq = client.request({
       hostname: '127.0.0.1',
       port: targetAuth.port,
       path: '/exa.language_server_pb.LanguageServerService/StreamAgentStateUpdates',
@@ -2386,62 +2807,139 @@ export async function fetchOfficialContextUsage(conversationId) {
       }
     }, res => {
       if (res.statusCode !== 200) {
-        req.destroy();
+        res.resume();
         cleanupAndResolve(null);
         return;
       }
 
       let buffer = Buffer.alloc(0);
       res.on('data', chunk => {
+        if (resolved) return;
         buffer = Buffer.concat([buffer, chunk]);
         while (buffer.length >= 5) {
+          const flags = buffer[0];
           const len = buffer.readUInt32BE(1);
+          if (len > 16 * 1024 * 1024) {
+            cleanupAndResolve(null);
+            return;
+          }
           if (buffer.length < 5 + len) break;
-          const frameData = buffer.slice(5, 5 + len);
-          buffer = buffer.slice(5 + len);
+          let frameData = buffer.subarray(5, 5 + len);
+          buffer = buffer.subarray(5 + len);
 
-          try {
-            const json = JSON.parse(frameData.toString('utf8'));
-            function findUsage(obj) {
-              if (!obj || typeof obj !== 'object') return null;
-              if (obj.contextWindowUsage) return obj.contextWindowUsage;
-              for (const k of Object.keys(obj)) {
-                const r = findUsage(obj[k]);
-                if (r) return r;
+          const isCompressed = (flags & 0x01) !== 0;
+          const isEndStream = (flags & 0x02) !== 0;
+          if (isCompressed) {
+            try {
+              frameData = zlib.gunzipSync(frameData);
+            } catch {
+              if (isEndStream) {
+                cleanupAndResolve(null);
+                return;
               }
-              return null;
+              continue;
             }
-            const usage = findUsage(json);
-            if (usage) {
-              req.destroy();
-              cleanupAndResolve({
-                maxContextTokens: usage.maxContextTokens || 256000,
-                estimatedTokensUsed: usage.estimatedTokensUsed || 0,
-                tokenGroups: usage.tokenGroups || []
-              });
+          }
+
+          let json = null;
+          try {
+            json = frameData.length > 0 ? JSON.parse(frameData.toString('utf8')) : {};
+          } catch {
+            if (isEndStream) {
+              cleanupAndResolve(null);
               return;
             }
-          } catch (e) {}
+            continue;
+          }
+
+          const findUsage = (obj) => {
+            if (!obj || typeof obj !== 'object') return null;
+            if (obj.contextWindowUsage) return obj.contextWindowUsage;
+            for (const k of Object.keys(obj)) {
+              const r = findUsage(obj[k]);
+              if (r) return r;
+            }
+            return null;
+          };
+          const usage = findUsage(json);
+          if (usage) {
+            cleanupAndResolve({
+              maxContextTokens: usage.maxContextTokens || 256000,
+              estimatedTokensUsed: usage.estimatedTokensUsed || 0,
+              tokenGroups: usage.tokenGroups || []
+            });
+            return;
+          }
+
+          // Fast-exit when initial stream frame contains no usage or Connect EndStreamResponse arrives
+          cleanupAndResolve(null);
+          return;
         }
       });
       res.on('end', () => cleanupAndResolve(null));
+      res.on('close', () => cleanupAndResolve(null));
+      res.on('error', () => cleanupAndResolve(null));
     });
 
-    req.on('error', () => cleanupAndResolve(null));
-    req.on('timeout', () => { req.destroy(); cleanupAndResolve(null); });
-    req.write(envelope);
+    streamReq.on('error', () => cleanupAndResolve(null));
+    streamReq.on('timeout', () => cleanupAndResolve(null));
+    streamReq.write(envelope);
+    streamReq.end();
 
-    setTimeout(() => {
-      req.destroy();
+    // Parallel unary existence probe: StreamAgentStateUpdates hangs until timeout for non-existent IDs,
+    // whereas GetCascadeTrajectory returns HTTP 404 trajectory not found in ~4ms.
+    const probePayload = JSON.stringify({ cascadeId: conversationId });
+    probeReq = client.request({
+      hostname: '127.0.0.1',
+      port: targetAuth.port,
+      path: '/exa.language_server_pb.LanguageServerService/GetCascadeTrajectory',
+      method: 'POST',
+      rejectUnauthorized: false,
+      timeout: 1200,
+      headers: {
+        'Content-Type': 'application/json',
+        'Connect-Protocol-Version': '1',
+        'x-codeium-csrf-token': targetAuth.csrf,
+        'Content-Length': Buffer.byteLength(probePayload, 'utf8')
+      }
+    }, (probeRes) => {
+      if (probeRes.statusCode !== 404) {
+        probeRes.resume();
+        return;
+      }
+      const chunks = [];
+      let total = 0;
+      probeRes.on('data', (c) => {
+        total += c.length;
+        if (total <= 8192) chunks.push(c);
+      });
+      probeRes.on('end', () => {
+        try {
+          const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+          if (parsed?.code === 'not_found' && /trajectory not found/i.test(String(parsed.message || ''))) {
+            cleanupAndResolve(null, { authoritativeNotFound: true });
+          }
+        } catch {}
+      });
+      probeRes.on('error', () => {});
+    });
+    probeReq.on('error', () => {});
+    probeReq.on('timeout', () => { try { probeReq.destroy(); } catch {} });
+    probeReq.write(probePayload);
+    probeReq.end();
+
+    timer = setTimeout(() => {
       cleanupAndResolve(null);
     }, 2000);
+    if (typeof timer.unref === 'function') timer.unref();
   });
 
   // Try each candidate in order until one returns valid usage
   for (const candidate of auth.candidates) {
     try {
-      const result = await runRequest(candidate);
-      if (result) return result;
+      const outcome = await runRequest(candidate);
+      if (outcome?.result) return outcome.result;
+      if (outcome?.authoritativeNotFound) return null;
     } catch (e) {}
   }
 
@@ -2462,6 +2960,12 @@ function findConversationDbPath(conversationId) {
   const safeId = conversationId.trim();
   // Reject path separators or traversal segments
   if (!/^[a-zA-Z0-9_-]+$/.test(safeId)) return null;
+
+  const appDataOverride = process.env.ANTIGRAVITY_APP_DATA_DIR;
+  if (appDataOverride) {
+    const candidate = path.join(appDataOverride, 'conversations', `${safeId}.db`);
+    return fs.existsSync(candidate) ? candidate : null;
+  }
 
   const geminiDir = path.join(os.homedir(), '.gemini');
   if (!fs.existsSync(geminiDir)) return null;
@@ -2490,50 +2994,77 @@ export function formatSessionCost(amount) {
 function computeCostSummaryFromEvents(events, source = 'session_db') {
   let inputCost = 0;
   let cachedCost = 0;
+  let cacheCreationCost = 0;
   let outputCost = 0;
   let cacheSaved = 0;
   let totalInputTokens = 0;
   let totalCachedTokens = 0;
+  let totalCacheCreationTokens = 0;
   let totalOutputTokens = 0;
+  let unpricedTokens = 0;
   let requestCount = 0;
+  const unpricedModels = new Set();
   const byModelMap = new Map();
 
   for (const e of events || []) {
     const inp = Number(e.input_tokens) || 0;
-    const cac = Number(e.cached_tokens) || 0;
+    const cac = Number(e.cached_tokens ?? e.cache_tokens) || 0;
+    const cacheCreate = Number(e.cache_creation_tokens ?? e.cache_write_tokens) || 0;
     const out = Number(e.output_tokens) || 0;
-    if (inp === 0 && cac === 0 && out === 0) continue;
+    if (inp === 0 && cac === 0 && cacheCreate === 0 && out === 0) continue;
 
     const modelName = String(e.model || '未知模型').trim() || '未知模型';
     const pricing = getModelPricing(modelName);
-    const evInpCost = pricing ? (inp / 1e6) * pricing.input : 0;
-    const evCacCost = pricing ? (cac / 1e6) * pricing.cached : 0;
-    const evOutCost = pricing ? (out / 1e6) * pricing.output : 0;
-    const evTotal = evInpCost + evCacCost + evOutCost;
-    const evSaved = pricing ? (cac / 1e6) * Math.max(0, pricing.input - pricing.cached) : 0;
+    const isPriced = pricing !== null;
+    const createRate = isPriced
+      ? (pricing.cacheCreation !== undefined ? pricing.cacheCreation : pricing.input)
+      : 0;
+    const evInpCost = isPriced ? (inp / 1e6) * pricing.input : 0;
+    const evCacCost = isPriced ? (cac / 1e6) * pricing.cached : 0;
+    const evCreateCost = isPriced ? (cacheCreate / 1e6) * createRate : 0;
+    const evOutCost = isPriced ? (out / 1e6) * pricing.output : 0;
+    const evTotal = evInpCost + evCacCost + evCreateCost + evOutCost;
+    const evSaved = isPriced ? (cac / 1e6) * Math.max(0, pricing.input - pricing.cached) : 0;
+
+    if (!isPriced) {
+      unpricedModels.add(modelName);
+      unpricedTokens += (inp + cac + cacheCreate + out);
+    }
 
     inputCost += evInpCost;
     cachedCost += evCacCost;
+    cacheCreationCost += evCreateCost;
     outputCost += evOutCost;
     cacheSaved += evSaved;
     totalInputTokens += inp;
     totalCachedTokens += cac;
+    totalCacheCreationTokens += cacheCreate;
     totalOutputTokens += out;
     requestCount += 1;
 
     let m = byModelMap.get(modelName);
     if (!m) {
-      m = { model: modelName, cost: 0, requests: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0 };
+      m = {
+        model: modelName,
+        isPriced,
+        cost: 0,
+        requests: 0,
+        inputTokens: 0,
+        cachedTokens: 0,
+        cacheCreationTokens: 0,
+        outputTokens: 0
+      };
       byModelMap.set(modelName, m);
     }
     m.cost += evTotal;
     m.requests += 1;
     m.inputTokens += inp;
     m.cachedTokens += cac;
+    m.cacheCreationTokens += cacheCreate;
     m.outputTokens += out;
   }
 
-  const total = inputCost + cachedCost + outputCost;
+  const total = inputCost + cachedCost + cacheCreationCost + outputCost;
   const byModel = Array.from(byModelMap.values())
     .map(m => ({ ...m, cost: Number(m.cost.toFixed(6)), formatted: formatSessionCost(m.cost) }))
     .sort((a, b) => b.cost - a.cost);
@@ -2543,12 +3074,16 @@ function computeCostSummaryFromEvents(events, source = 'session_db') {
     formatted: formatSessionCost(total),
     inputCost: Number(inputCost.toFixed(6)),
     cachedCost: Number(cachedCost.toFixed(6)),
+    cacheCreationCost: Number(cacheCreationCost.toFixed(6)),
     outputCost: Number(outputCost.toFixed(6)),
     cacheSaved: Number(cacheSaved.toFixed(6)),
     requestCount,
     totalInputTokens,
     totalCachedTokens,
+    totalCacheCreationTokens,
     totalOutputTokens,
+    unpricedCount: unpricedModels.size,
+    unpricedTokens,
     source,
     byModel
   };
@@ -2626,9 +3161,11 @@ export function analyzeSessionPerformance(conversationId) {
   const dbPath = findConversationDbPath(conversationId);
   if (!dbPath) return null;
 
+  const pricingVersion = loadPricingState().version;
   const dbSig = getDbFileSignature(dbPath);
-  const cachedPerf = dbSig ? sessionPerfCache.get(dbPath) : null;
-  if (cachedPerf && cachedPerf.sig === dbSig) {
+  const cacheKey = dbSig ? `${dbSig}|p${pricingVersion}` : null;
+  const cachedPerf = cacheKey ? sessionPerfCache.get(dbPath) : null;
+  if (cachedPerf && cachedPerf.sig === cacheKey) {
     return cachedPerf.result;
   }
 
@@ -2642,7 +3179,7 @@ export function analyzeSessionPerformance(conversationId) {
       try {
         genRows = db.prepare('SELECT idx, data, length(data) as len FROM gen_metadata WHERE data IS NOT NULL ORDER BY idx').all();
         try {
-          stepRows = db.prepare('SELECT status, CASE WHEN length(step_payload) <= 1048576 THEN step_payload ELSE NULL END as p FROM steps WHERE step_type = 15 ORDER BY idx').all();
+          stepRows = db.prepare('SELECT idx, CASE WHEN length(metadata) <= 65536 THEN metadata ELSE NULL END as m, status, CASE WHEN length(step_payload) <= 1048576 THEN step_payload ELSE NULL END as p FROM steps WHERE step_type = 15 ORDER BY idx').all();
         } catch {}
         useRawBlob = true;
       } finally {
@@ -2657,21 +3194,45 @@ export function analyzeSessionPerformance(conversationId) {
       try {
         stepRows = querySqlite(
           dbPath,
-          'SELECT status, CASE WHEN length(step_payload) <= 1048576 THEN hex(step_payload) ELSE NULL END as p FROM steps WHERE step_type = 15 ORDER BY idx',
+          'SELECT idx, CASE WHEN length(metadata) <= 65536 THEN hex(metadata) ELSE NULL END as m, status, CASE WHEN length(step_payload) <= 1048576 THEN hex(step_payload) ELSE NULL END as p FROM steps WHERE step_type = 15 ORDER BY idx',
           5000
         );
       } catch {}
     }
 
     if (!genRows || genRows.length === 0) {
-      if (dbSig) setBoundedCache(sessionPerfCache, dbPath, { sig: dbSig, result: null }, 32);
+      if (cacheKey) setBoundedCache(sessionPerfCache, dbPath, { sig: cacheKey, result: null }, SESSION_PERF_CACHE_MAX);
       return null;
     }
 
-    let stepCompleteFlags = null;
-    if (Array.isArray(stepRows) && stepRows.length >= genRows.length) {
-      stepCompleteFlags = stepRows.map(r => isTextCompleteStep(r.status, r.p));
+    const hasStepTable = Array.isArray(stepRows);
+    const stepRecords = [];
+    if (hasStepTable) {
+      for (let i = 0; i < stepRows.length; i++) {
+        const sr = stepRows[i];
+        const sIdx = (sr.idx !== undefined && sr.idx !== null) ? Number(sr.idx) : i;
+        let ts = null;
+        if (sr.m) {
+          const metaBuf = useRawBlob ? sr.m : Buffer.from(sr.m, 'hex');
+          const f1 = getBytesField(1, metaBuf);
+          if (f1) {
+            const sec = getVarintField(1, f1);
+            if (sec && sec > 0) ts = sec;
+          }
+        }
+        const textComplete = sr.p ? isTextCompleteStep(sr.status, sr.p) : false;
+        stepRecords.push({ idx: sIdx, ts, textComplete });
+      }
     }
+
+    const decodedGenItems = genRows.map(r => {
+      const genIdx = Number(r.idx);
+      const blobSize = Number(r.len || 0);
+      const rawPayload = useRawBlob ? r.data : r.h;
+      const oversized = blobSize > 64 * 1024 * 1024 || !rawPayload;
+      const { wrapped, embTs } = oversized ? { wrapped: null, embTs: null } : extractWrappedAndTimestamp(rawPayload, useRawBlob);
+      return { genIdx, oversized, wrapped, embTs };
+    });
 
     const ttftValues = [];
     const completePrimaryBodySpeeds = [];
@@ -2690,18 +3251,16 @@ export function analyzeSessionPerformance(conversationId) {
     let sumTotalDuration = 0;
     let durationTurnCount = 0;
     const costEvents = [];
+    const cursorState = { stepCursor: 0 };
 
-    for (let ordinal = 0; ordinal < genRows.length; ordinal++) {
-      const r = genRows[ordinal];
-      const blobSize = Number(r.len || 0);
-      const rawPayload = useRawBlob ? r.data : r.h;
-      if (blobSize > 64 * 1024 * 1024 || !rawPayload) continue;
+    for (let ordinal = 0; ordinal < decodedGenItems.length; ordinal++) {
+      const item = decodedGenItems[ordinal];
+      const nextItem = ordinal + 1 < decodedGenItems.length ? decodedGenItems[ordinal + 1] : null;
+      const { genIdx, oversized, wrapped, embTs } = item;
+      if (oversized || !wrapped) continue;
 
-      const buf = useRawBlob ? rawPayload : Buffer.from(rawPayload, 'hex');
-      const wrapped = getBytesField(1, buf);
-      if (!wrapped) continue;
-
-      const isComplete = stepCompleteFlags ? stepCompleteFlags[ordinal] : true;
+      const matchedStep = hasStepTable ? findBestStepMatch(stepRecords, genIdx, embTs, cursorState, nextItem) : null;
+      const isComplete = (hasStepTable && matchedStep) ? matchedStep.textComplete : false;
       const usage = getBytesField(4, wrapped);
       const outputTokens = usage ? (getVarintField(3, usage) || 0) : 0;
       const bodyTokens = usage ? (getVarintField(10, usage) || 0) : 0;
@@ -2747,8 +3306,9 @@ export function analyzeSessionPerformance(conversationId) {
         }
       }
 
-      const turnDuration = (firstTextSec || 0) + (streamSec || 0);
-      if (turnDuration > 0 && (firstTextSec || streamSec)) {
+      // Only include turnDuration when BOTH TTFT and streamSec are valid & positive
+      if (firstTextSec && firstTextSec > 0 && streamSec && streamSec > 0) {
+        const turnDuration = firstTextSec + streamSec;
         sumOutputTokens += outputTokens;
         sumTotalDuration += turnDuration;
         durationTurnCount++;
@@ -2796,7 +3356,7 @@ export function analyzeSessionPerformance(conversationId) {
     };
     const postDbSig = getDbFileSignature(dbPath) || dbSig;
     if (postDbSig) {
-      setBoundedCache(sessionPerfCache, dbPath, { sig: postDbSig, result: perfResult }, 32);
+      setBoundedCache(sessionPerfCache, dbPath, { sig: `${postDbSig}|p${pricingVersion}`, result: perfResult }, SESSION_PERF_CACHE_MAX);
     }
     return perfResult;
   } catch (e) {
@@ -2804,16 +3364,57 @@ export function analyzeSessionPerformance(conversationId) {
   }
 }
 
+function extractConversationIdFromTranscriptPath(transcriptPath) {
+  if (!transcriptPath || typeof transcriptPath !== 'string') return '';
+  try {
+    const normPath = path.resolve(transcriptPath);
+    const normBrainRoot = path.resolve(getAppDataDir(), 'brain');
+    const rel = path.relative(normBrainRoot, normPath);
+    if (rel && !rel.startsWith('..') && !path.isAbsolute(rel)) {
+      const seg = rel.split(/[/\\]/)[0];
+      if (seg) return seg;
+    }
+  } catch {}
+  const anchored = transcriptPath.match(/(?:^|[/\\])brain[/\\]([^/\\]+)[/\\]\.system_generated[/\\]/);
+  return anchored ? anchored[1] : '';
+}
+
+export function applyPresetToOverview(overview, presetInfo) {
+  if (!overview || typeof overview !== 'object') return overview;
+  if (!presetInfo || typeof presetInfo !== 'object') return overview;
+  if (presetInfo.preset !== undefined) {
+    overview.activePreset = presetInfo.preset;
+  }
+  overview.targetLimit = presetInfo.targetLimit ?? null;
+  const lim = Number(presetInfo.targetLimit);
+  if (Number.isFinite(lim) && lim > 0) {
+    const cur = Number(overview.currentTotalContext) || 0;
+    const usagePercent = Math.min(100, Math.round((cur / lim) * 1000) / 10);
+    overview.effectiveLimit = lim;
+    overview.usagePercent = usagePercent;
+    overview.remainingTokens = Math.max(0, lim - cur);
+    if ('healthStatus' in overview || 'healthLevel' in overview) {
+      if (usagePercent > 80) {
+        overview.healthStatus = '危险 (Critical: >80%)';
+        overview.healthLevel = 'critical';
+      } else if (usagePercent > 60) {
+        overview.healthStatus = '警告 (Warning: >60%)';
+        overview.healthLevel = 'warning';
+      } else {
+        overview.healthStatus = '良好 (Healthy)';
+        overview.healthLevel = 'info';
+      }
+    }
+  }
+  return overview;
+}
+
 export async function analyzeTranscript(transcriptPath, options = {}) {
   if (!transcriptPath || !fs.existsSync(transcriptPath)) {
     throw new Error(`Transcript file not found: ${transcriptPath}`);
   }
 
-  let conversationId = options.conversationId || '';
-  if (!conversationId) {
-    const match = transcriptPath.match(/brain[/\\]([^/\\]+)/);
-    if (match) conversationId = match[1];
-  }
+  let conversationId = options.conversationId || extractConversationIdFromTranscriptPath(transcriptPath);
 
   const st = fs.statSync(transcriptPath);
   const transcriptSig = `${st.mtimeMs}:${st.size}`;
@@ -2886,9 +3487,6 @@ export async function analyzeTranscript(transcriptPath, options = {}) {
           modelName = modelMatch[1].trim();
           modelLimit = resolveModelLimit(modelName);
           pendingSwitchReason = 'manual';
-        } else if (activePhase === 'exec') {
-          activePhase = 'plan';
-          pendingSwitchReason = 'exec_to_plan';
         }
       } else if (type === 'SYSTEM_MESSAGE') {
         if (/Plan mode is off\b|this turn runs on the execution model/i.test(content)) {
@@ -2906,38 +3504,34 @@ export async function analyzeTranscript(transcriptPath, options = {}) {
 
       if (isCompactionCheckpoint) {
         if (pendingCompaction) {
-          compactions.push({
-            index: compactions.length + 1,
-            step: pendingCompaction.step,
-            timestamp: pendingCompaction.timestamp,
-            before_turn: pendingCompaction.before_turn,
-            turn: null,
-            before_tokens: pendingCompaction.before_tokens,
-            after_tokens: null,
-            saved_tokens: null,
-            source: pendingCompaction.source
-          });
+          pendingCompaction.step = stepIndex;
+          pendingCompaction.timestamp = entry.created_at || pendingCompaction.timestamp;
+          if (pendingCompaction.source !== 'SYSTEM_MESSAGE' && type === 'SYSTEM_MESSAGE') {
+            pendingCompaction.source = 'SYSTEM_MESSAGE';
+          }
+        } else {
+          pendingCompaction = {
+            step: stepIndex,
+            timestamp: entry.created_at || null,
+            before_turn: totalModelTurns > 0 ? totalModelTurns : null,
+            before_tokens: currentContext > 0 ? currentContext : null,
+            source: type === 'CHECKPOINT' ? 'CHECKPOINT' : 'SYSTEM_MESSAGE'
+          };
         }
-        pendingCompaction = {
-          step: stepIndex,
-          timestamp: entry.created_at || null,
-          before_turn: totalModelTurns > 0 ? totalModelTurns : null,
-          before_tokens: currentContext > 0 ? currentContext : null,
-          source: type === 'CHECKPOINT' ? 'CHECKPOINT' : 'SYSTEM_MESSAGE'
-        };
       }
 
       if (type === 'PLANNER_RESPONSE' && typeof entry.input_tokens === 'number') {
         totalModelTurns++;
         const inp = entry.input_tokens;
         const cch = entry.cache_read_tokens || 0;
+        const cacheCreation = Number(entry.cache_creation_tokens ?? entry.cache_write_tokens ?? 0) || 0;
         const out = entry.output_tokens || 0;
         const prevContext = currentContext;
 
         totalInputTokens = inp;
         totalCacheReadTokens = cch;
         totalOutputTokens += out;
-        currentContext = inp + cch;
+        currentContext = inp + cch + cacheCreation;
         cumulativeCacheRead += cch;
         cumulativeWindow += currentContext;
         const turnCacheHitRatio = currentContext > 0 ? Number(((cch / currentContext) * 100).toFixed(1)) : 0;
@@ -3023,6 +3617,7 @@ export async function analyzeTranscript(transcriptPath, options = {}) {
           same_model_prev_turn: sameModelPrevTurn,
           input_tokens: inp,
           cache_tokens: cch,
+          ...(cacheCreation > 0 ? { cache_creation_tokens: cacheCreation } : {}),
           cache_hit_ratio: turnCacheHitRatio,
           output_tokens: out,
           total_context: currentContext,
@@ -3229,12 +3824,13 @@ export async function analyzeTranscript(transcriptPath, options = {}) {
   const sessionCost = (performance && performance.cost)
     ? performance.cost
     : computeCostSummaryFromEvents(
-        [{
-          model: localParsed.modelName,
-          input_tokens: localParsed.totalInputTokens,
-          cached_tokens: localParsed.totalCacheReadTokens,
-          output_tokens: localParsed.totalOutputTokens
-        }],
+        localParsed.timeline.map(t => ({
+          model: t.model,
+          input_tokens: t.input_tokens,
+          cached_tokens: t.cache_tokens,
+          cache_creation_tokens: t.cache_creation_tokens || 0,
+          output_tokens: t.output_tokens
+        })),
         'transcript_fallback'
       );
 
@@ -3260,7 +3856,9 @@ export async function analyzeTranscript(transcriptPath, options = {}) {
       totalOutputTokens: localParsed.totalOutputTokens,
       totalModelTurns: localParsed.totalModelTurns,
       estimatedCost: sessionCost.total,
-      estimatedCostFormatted: sessionCost.formatted
+      estimatedCostFormatted: sessionCost.formatted,
+      unpricedCount: sessionCost.unpricedCount || 0,
+      unpricedTokens: sessionCost.unpricedTokens || 0
     },
     cost: sessionCost,
     performance,

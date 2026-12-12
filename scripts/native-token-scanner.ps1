@@ -81,9 +81,9 @@ public class NativeTokenScanner {
                 if (offset > bytes.Length) return null;
             } else if (wireType == 2) {
                 ulong? len = DecodeVarint(bytes, ref offset);
-                if (!len.HasValue || (int)len.Value < 0) return null;
+                if (!len.HasValue || len.Value > (ulong)int.MaxValue) return null;
                 int length = (int)len.Value;
-                if (offset + length > bytes.Length) return null;
+                if (length < 0 || length > bytes.Length - offset) return null;
                 if (num == fieldNum) {
                     byte[] slice = new byte[length];
                     Array.Copy(bytes, offset, slice, 0, length);
@@ -119,9 +119,10 @@ public class NativeTokenScanner {
                 if (offset > bytes.Length) return null;
             } else if (wireType == 2) {
                 ulong? len = DecodeVarint(bytes, ref offset);
-                if (!len.HasValue) return null;
-                offset += (int)len.Value;
-                if (offset > bytes.Length) return null;
+                if (!len.HasValue || len.Value > (ulong)int.MaxValue) return null;
+                int length = (int)len.Value;
+                if (length < 0 || length > bytes.Length - offset) return null;
+                offset += length;
             } else {
                 return null;
             }
@@ -147,6 +148,12 @@ public class NativeTokenScanner {
         return (val > 0 && !double.IsInfinity(val) && !double.IsNaN(val)) ? (double?)val : null;
     }
 
+    public class StepRecord {
+        public long idx;
+        public long? ts;
+        public bool textComplete;
+    }
+
     public class Sample {
         public string model;
         public string source;
@@ -162,6 +169,7 @@ public class NativeTokenScanner {
         public ulong cached_tokens;
         public ulong total_tokens;
         public long timestamp_seconds;
+        public double cost;
     }
 
     public class Totals {
@@ -170,6 +178,7 @@ public class NativeTokenScanner {
         public ulong cached_tokens = 0;
         public ulong total_tokens = 0;
         public ulong request_count = 0;
+        public double cost = 0.0;
 
         public void Add(Event e) {
             input_tokens += e.input_tokens;
@@ -177,7 +186,178 @@ public class NativeTokenScanner {
             cached_tokens += e.cached_tokens;
             total_tokens += e.total_tokens;
             request_count += 1;
+            cost += e.cost;
         }
+    }
+
+    private static readonly KeyValuePair<string, double[]>[] DefaultPricing = new KeyValuePair<string, double[]>[] {
+        new KeyValuePair<string, double[]>("gemini-4-neon", new double[] { 3.00, 15.00, 0.15 }),
+        new KeyValuePair<string, double[]>("gemini 4 neon", new double[] { 3.00, 15.00, 0.15 }),
+        new KeyValuePair<string, double[]>("google/gemini-4-neon", new double[] { 3.00, 15.00, 0.15 }),
+        new KeyValuePair<string, double[]>("gemini-3.8-flash", new double[] { 0.825, 4.125, 0.0825 }),
+        new KeyValuePair<string, double[]>("gemini 3.8 flash", new double[] { 0.825, 4.125, 0.0825 }),
+        new KeyValuePair<string, double[]>("gemini 3.8 flash (high)", new double[] { 0.825, 4.125, 0.0825 }),
+        new KeyValuePair<string, double[]>("gemini 3.8 flash high", new double[] { 0.825, 4.125, 0.0825 }),
+        new KeyValuePair<string, double[]>("gemini-3.8-flash-tiered", new double[] { 0.825, 4.125, 0.0825 }),
+        new KeyValuePair<string, double[]>("gemini-3.8-flash-n", new double[] { 0.825, 4.125, 0.0825 }),
+        new KeyValuePair<string, double[]>("google/gemini-3.8-flash", new double[] { 0.825, 4.125, 0.0825 }),
+        new KeyValuePair<string, double[]>("gemini-3.7-flash", new double[] { 0.75, 3.75, 0.075 }),
+        new KeyValuePair<string, double[]>("gemini 3.7 flash", new double[] { 0.75, 3.75, 0.075 }),
+        new KeyValuePair<string, double[]>("google/gemini-3.7-flash", new double[] { 0.75, 3.75, 0.075 }),
+        new KeyValuePair<string, double[]>("gemini-3.6-flash", new double[] { 0.75, 3.75, 0.075 }),
+        new KeyValuePair<string, double[]>("gemini 3.6 flash", new double[] { 0.75, 3.75, 0.075 }),
+        new KeyValuePair<string, double[]>("google/gemini-3.6-flash", new double[] { 0.75, 3.75, 0.075 }),
+        new KeyValuePair<string, double[]>("gemini-3.1-pro", new double[] { 2.00, 12.00, 0.20 }),
+        new KeyValuePair<string, double[]>("gemini 3.1 pro", new double[] { 2.00, 12.00, 0.20 }),
+        new KeyValuePair<string, double[]>("gemini-3.1-pro-preview", new double[] { 2.00, 12.00, 0.20 }),
+        new KeyValuePair<string, double[]>("google/gemini-3.1-pro-preview", new double[] { 2.00, 12.00, 0.20 }),
+        new KeyValuePair<string, double[]>("gemini-nano-banana-2.1", new double[] { 1.50, 7.50, 0.0 }),
+        new KeyValuePair<string, double[]>("nano banana 2.1", new double[] { 1.50, 7.50, 0.0 }),
+        new KeyValuePair<string, double[]>("google/gemini-nano-banana-2.1", new double[] { 1.50, 7.50, 0.0 }),
+        new KeyValuePair<string, double[]>("gemini-3.1-flash-image", new double[] { 0.50, 3.00, 0.0 }),
+        new KeyValuePair<string, double[]>("nano banana 2", new double[] { 0.50, 3.00, 0.0 }),
+        new KeyValuePair<string, double[]>("google/gemini-3.1-flash-image", new double[] { 0.50, 3.00, 0.0 }),
+        new KeyValuePair<string, double[]>("gemini-4-argon", new double[] { 2.00, 10.00, 0.10 }),
+        new KeyValuePair<string, double[]>("gemini 4 argon", new double[] { 2.00, 10.00, 0.10 }),
+        new KeyValuePair<string, double[]>("google/gemini-4-argon", new double[] { 2.00, 10.00, 0.10 }),
+        new KeyValuePair<string, double[]>("gemini-4-carbon", new double[] { 2.00, 10.00, 0.10 }),
+        new KeyValuePair<string, double[]>("gemini 4 carbon", new double[] { 2.00, 10.00, 0.10 }),
+        new KeyValuePair<string, double[]>("google/gemini-4-carbon", new double[] { 2.00, 10.00, 0.10 }),
+        new KeyValuePair<string, double[]>("gemini-4-hydrogen", new double[] { 1.50, 7.50, 0.075 }),
+        new KeyValuePair<string, double[]>("gemini 4 hydrogen", new double[] { 1.50, 7.50, 0.075 }),
+        new KeyValuePair<string, double[]>("google/gemini-4-hydrogen", new double[] { 1.50, 7.50, 0.075 }),
+        new KeyValuePair<string, double[]>("claude-sonnet-4.6", new double[] { 3.00, 15.00, 0.30 }),
+        new KeyValuePair<string, double[]>("claude-sonnet-4-6", new double[] { 3.00, 15.00, 0.30 }),
+        new KeyValuePair<string, double[]>("claude sonnet 4.6", new double[] { 3.00, 15.00, 0.30 }),
+        new KeyValuePair<string, double[]>("claude sonnet 4.6 (thinking)", new double[] { 3.00, 15.00, 0.30 }),
+        new KeyValuePair<string, double[]>("anthropic/claude-sonnet-4.6", new double[] { 3.00, 15.00, 0.30 }),
+        new KeyValuePair<string, double[]>("claude-opus-4.6", new double[] { 5.00, 25.00, 0.50 }),
+        new KeyValuePair<string, double[]>("claude-opus-4-6", new double[] { 5.00, 25.00, 0.50 }),
+        new KeyValuePair<string, double[]>("claude opus 4.6", new double[] { 5.00, 25.00, 0.50 }),
+        new KeyValuePair<string, double[]>("claude opus 4.6 (thinking)", new double[] { 5.00, 25.00, 0.50 }),
+        new KeyValuePair<string, double[]>("anthropic/claude-opus-4.6", new double[] { 5.00, 25.00, 0.50 }),
+        new KeyValuePair<string, double[]>("gpt-oss-120b", new double[] { 0.15, 0.60, 0.075 }),
+        new KeyValuePair<string, double[]>("gpt-oss 120b", new double[] { 0.15, 0.60, 0.075 }),
+        new KeyValuePair<string, double[]>("gpt-oss 120b (medium)", new double[] { 0.15, 0.60, 0.075 }),
+        new KeyValuePair<string, double[]>("openai/gpt-oss-120b", new double[] { 0.15, 0.60, 0.075 }),
+        new KeyValuePair<string, double[]>("claude-sonnet-5.5", new double[] { 2.00, 10.00, 0.10 }),
+        new KeyValuePair<string, double[]>("claude-sonnet-5-5", new double[] { 2.00, 10.00, 0.10 }),
+        new KeyValuePair<string, double[]>("claude sonnet 5.5", new double[] { 2.00, 10.00, 0.10 }),
+        new KeyValuePair<string, double[]>("claude-sonnet-5-5-high", new double[] { 2.00, 10.00, 0.10 }),
+        new KeyValuePair<string, double[]>("claude sonnet 5.5 (high)", new double[] { 2.00, 10.00, 0.10 }),
+        new KeyValuePair<string, double[]>("claude sonnet 5.5 (thinking)", new double[] { 2.00, 10.00, 0.10 }),
+        new KeyValuePair<string, double[]>("anthropic/claude-sonnet-5.5", new double[] { 2.00, 10.00, 0.10 }),
+        new KeyValuePair<string, double[]>("claude-opus-5.5", new double[] { 4.00, 20.00, 0.20 }),
+        new KeyValuePair<string, double[]>("claude-opus-5-5", new double[] { 4.00, 20.00, 0.20 }),
+        new KeyValuePair<string, double[]>("claude opus 5.5", new double[] { 4.00, 20.00, 0.20 }),
+        new KeyValuePair<string, double[]>("claude-opus-5-5-high", new double[] { 4.00, 20.00, 0.20 }),
+        new KeyValuePair<string, double[]>("claude opus 5.5 (high)", new double[] { 4.00, 20.00, 0.20 }),
+        new KeyValuePair<string, double[]>("claude opus 5.5 (thinking)", new double[] { 4.00, 20.00, 0.20 }),
+        new KeyValuePair<string, double[]>("anthropic/claude-opus-5.5", new double[] { 4.00, 20.00, 0.20 })
+    };
+
+    private static double[] MatchPricingTable(string lower, List<KeyValuePair<string, double[]>> sortedDesc) {
+        foreach (var kv in sortedDesc) {
+            if (kv.Key == lower) return kv.Value;
+        }
+        foreach (var kv in sortedDesc) {
+            if (lower.Contains(kv.Key)) return kv.Value;
+        }
+        return null;
+    }
+
+    private static double[] GetModelPricing(string modelName, List<KeyValuePair<string, double[]>> customSorted, List<KeyValuePair<string, double[]>> defaultSorted) {
+        if (string.IsNullOrWhiteSpace(modelName)) return null;
+        string lower = modelName.ToLowerInvariant().Trim();
+        if (customSorted != null && customSorted.Count > 0) {
+            double[] customHit = MatchPricingTable(lower, customSorted);
+            if (customHit != null) return customHit;
+        }
+        if (lower.Contains("1.5") || lower.Contains("gemini-3-flash") || lower.Contains("gemini 3 flash") || lower.Contains("3.5") || lower.Contains("3-5")) {
+            return null;
+        }
+        double[] defHit = MatchPricingTable(lower, defaultSorted);
+        if (defHit != null) return defHit;
+        if (lower.Contains("opus") && (lower.Contains("5.5") || lower.Contains("5-5"))) return new double[] { 4.00, 20.00, 0.20 };
+        if (lower.Contains("sonnet") && (lower.Contains("5.5") || lower.Contains("5-5"))) return new double[] { 2.00, 10.00, 0.10 };
+        if (lower.Contains("opus") && (lower.Contains("4.6") || lower.Contains("4-6"))) return new double[] { 5.00, 25.00, 0.50 };
+        if (lower.Contains("sonnet") && (lower.Contains("4.6") || lower.Contains("4-6"))) return new double[] { 3.00, 15.00, 0.30 };
+        if (lower.Contains("gpt-oss") && lower.Contains("120b")) return new double[] { 0.15, 0.60, 0.075 };
+        if (lower.Contains("neon")) return new double[] { 3.00, 15.00, 0.15 };
+        if (lower.Contains("carbon")) return new double[] { 2.00, 10.00, 0.10 };
+        if (lower.Contains("hydrogen")) return new double[] { 1.50, 7.50, 0.075 };
+        if (lower.Contains("argon")) return new double[] { 2.00, 10.00, 0.10 };
+        if (lower.Contains("3.8") && lower.Contains("flash")) return new double[] { 0.825, 4.125, 0.0825 };
+        if ((lower.Contains("3.7") || lower.Contains("3.6")) && lower.Contains("flash")) return new double[] { 0.75, 3.75, 0.075 };
+        if (lower.Contains("3.1") && lower.Contains("pro")) return new double[] { 2.00, 12.00, 0.20 };
+        if (lower.Contains("nano banana 2.1") || lower.Contains("nano-banana-2.1")) return new double[] { 1.50, 7.50, 0.0 };
+        if (lower.Contains("nano banana 2") || lower.Contains("nano-banana-2")) return new double[] { 0.50, 3.00, 0.0 };
+        return null;
+    }
+
+    private static double ComputeEventCost(string modelName, ulong inp, ulong outTok, ulong cached, Dictionary<string, double[]> pricingCache, List<KeyValuePair<string, double[]>> customSorted, List<KeyValuePair<string, double[]>> defaultSorted) {
+        string key = modelName ?? "";
+        double[] rate;
+        if (!pricingCache.TryGetValue(key, out rate)) {
+            rate = GetModelPricing(key, customSorted, defaultSorted);
+            pricingCache[key] = rate;
+        }
+        if (rate == null) return 0.0;
+        return ((double)inp / 1000000.0) * rate[0] + ((double)outTok / 1000000.0) * rate[1] + ((double)cached / 1000000.0) * rate[2];
+    }
+
+    private static StepRecord FindBestStepMatch(List<StepRecord> stepRecords, long genIdx, long? embTs, ref int stepCursor, long? nextEmbTs) {
+        int start = stepCursor;
+        if (start >= stepRecords.Count) return null;
+
+        if (embTs.HasValue && embTs.Value > 0) {
+            int bestIdx = -1;
+            long bestDiff = long.MaxValue;
+            for (int j = start; j < stepRecords.Count; j++) {
+                StepRecord s = stepRecords[j];
+                if (!s.ts.HasValue || s.ts.Value <= 0) continue;
+                long diff = Math.Abs(s.ts.Value - embTs.Value);
+                if (diff <= 120) {
+                    if (diff < bestDiff || (diff == bestDiff && s.idx == genIdx && stepRecords[bestIdx].idx != genIdx)) {
+                        bestDiff = diff;
+                        bestIdx = j;
+                    }
+                } else if (s.ts.Value > embTs.Value + 120 && bestIdx >= 0) {
+                    break;
+                }
+            }
+            if (bestIdx >= 0) {
+                if (nextEmbTs.HasValue && nextEmbTs.Value > 0 && stepRecords[bestIdx].ts.HasValue) {
+                    long nextDiff = Math.Abs(stepRecords[bestIdx].ts.Value - nextEmbTs.Value);
+                    bool hasLaterStep = (bestIdx + 1) < stepRecords.Count &&
+                        stepRecords[bestIdx + 1].ts.HasValue &&
+                        stepRecords[bestIdx + 1].ts.Value > 0 &&
+                        Math.Abs(stepRecords[bestIdx + 1].ts.Value - nextEmbTs.Value) <= nextDiff;
+                    if (nextDiff < bestDiff && !hasLaterStep) {
+                        return null;
+                    }
+                }
+                stepCursor = bestIdx + 1;
+                return stepRecords[bestIdx];
+            }
+        }
+
+        for (int j = start; j < stepRecords.Count; j++) {
+            StepRecord s = stepRecords[j];
+            if (s.idx == genIdx) {
+                if (!embTs.HasValue || !s.ts.HasValue || Math.Abs(s.ts.Value - embTs.Value) <= 600) {
+                    stepCursor = j + 1;
+                    return s;
+                }
+            }
+        }
+
+        if (!embTs.HasValue || !stepRecords[start].ts.HasValue) {
+            StepRecord s = stepRecords[start];
+            stepCursor = start + 1;
+            return s;
+        }
+        return null;
     }
 
     public static byte[] ReadBlob(IntPtr stmt, int col) {
@@ -190,24 +370,51 @@ public class NativeTokenScanner {
         return b;
     }
 
-    public static string GetStatsJson() {
+    public static string GetStatsJson(Dictionary<string, double[]> customRates = null) {
+        string appDataOverride = Environment.GetEnvironmentVariable("ANTIGRAVITY_APP_DATA_DIR");
         string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
         string geminiDir = Path.Combine(home, ".gemini");
         List<string> dbFiles = new List<string>();
+        string archivePath;
 
-        if (Directory.Exists(geminiDir)) {
-            foreach (var dir in Directory.GetDirectories(geminiDir)) {
-                string name = Path.GetFileName(dir);
-                if (name.StartsWith("antigravity")) {
-                    string convDir = Path.Combine(dir, "conversations");
-                    if (Directory.Exists(convDir)) {
-                        foreach (var f in Directory.GetFiles(convDir, "*.db")) {
-                            dbFiles.Add(f);
+        if (!string.IsNullOrWhiteSpace(appDataOverride)) {
+            string normAppDir = Path.GetFullPath(appDataOverride.Trim());
+            string convDir = Path.Combine(normAppDir, "conversations");
+            if (Directory.Exists(convDir)) {
+                foreach (var f in Directory.GetFiles(convDir, "*.db")) {
+                    dbFiles.Add(f);
+                }
+            }
+            archivePath = Path.Combine(normAppDir, "token_usage_archive.db");
+        } else {
+            if (Directory.Exists(geminiDir)) {
+                foreach (var dir in Directory.GetDirectories(geminiDir)) {
+                    string name = Path.GetFileName(dir);
+                    if (name.StartsWith("antigravity")) {
+                        string convDir = Path.Combine(dir, "conversations");
+                        if (Directory.Exists(convDir)) {
+                            foreach (var f in Directory.GetFiles(convDir, "*.db")) {
+                                dbFiles.Add(f);
+                            }
                         }
                     }
                 }
             }
+            archivePath = Path.Combine(geminiDir, "antigravity", "token_usage_archive.db");
         }
+
+        List<KeyValuePair<string, double[]>> customSorted = new List<KeyValuePair<string, double[]>>();
+        if (customRates != null) {
+            foreach (var kv in customRates) {
+                if (!string.IsNullOrWhiteSpace(kv.Key) && kv.Value != null && kv.Value.Length >= 3) {
+                    customSorted.Add(new KeyValuePair<string, double[]>(kv.Key.ToLowerInvariant().Trim(), kv.Value));
+                }
+            }
+            customSorted.Sort((a, b) => b.Key.Length.CompareTo(a.Key.Length));
+        }
+        List<KeyValuePair<string, double[]>> defaultSorted = new List<KeyValuePair<string, double[]>>(DefaultPricing);
+        defaultSorted.Sort((a, b) => b.Key.Length.CompareTo(a.Key.Length));
+        Dictionary<string, double[]> pricingCache = new Dictionary<string, double[]>(StringComparer.Ordinal);
 
         List<Sample> samples = new List<Sample>();
         List<Event> events = new List<Event>();
@@ -218,16 +425,14 @@ public class NativeTokenScanner {
 
         DateTime nowLocal = DateTime.Now;
         DateTime todayDate = nowLocal.Date;
-        DateTime start30Days = todayDate.AddDays(-29);
-        long start30Sec = new DateTimeOffset(start30Days).ToUnixTimeSeconds();
+        long todayEndSec = new DateTimeOffset(todayDate.AddDays(1).AddMilliseconds(-1)).ToUnixTimeSeconds();
+        long start30Sec = new DateTimeOffset(todayDate.AddDays(-29)).ToUnixTimeSeconds();
         long nowSec = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
         long maxAge = 7 * 24 * 3600;
         DateTime perfCutoffUtc = DateTime.UtcNow.AddDays(-8);
 
         dbFiles.Sort((a, b) => File.GetLastWriteTimeUtc(b).CompareTo(File.GetLastWriteTimeUtc(a)));
 
-        // Scan archive db if exists
-        string archivePath = Path.Combine(geminiDir, "antigravity", "token_usage_archive.db");
         HashSet<string> liveSourceKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var p in dbFiles) {
             string rel = p.Replace('\\', '/');
@@ -278,14 +483,16 @@ public class NativeTokenScanner {
 
                         ulong uInp = 0, uOut = 0, uCch = 0, uTot = 0;
                         if (ulong.TryParse(sInp, out uInp) && ulong.TryParse(sOut, out uOut) && ulong.TryParse(sCch, out uCch) && ulong.TryParse(sTot, out uTot)) {
-                            if (ts >= start30Sec) {
+                            if (ts > 0) {
+                                string mName = string.IsNullOrEmpty(model) ? "未知模型" : model;
                                 events.Add(new Event {
-                                    model = model ?? "未知模型",
+                                    model = mName,
                                     input_tokens = uInp,
                                     output_tokens = uOut,
                                     cached_tokens = uCch,
                                     total_tokens = uTot,
-                                    timestamp_seconds = ts
+                                    timestamp_seconds = ts,
+                                    cost = ComputeEventCost(mName, uInp, uOut, uCch, pricingCache, customSorted, defaultSorted)
                                 });
                             }
                         }
@@ -322,15 +529,16 @@ public class NativeTokenScanner {
             // Read steps (skip step_payload outside 7d window or once enough recent samples exist)
             bool needPerfPayload = File.GetLastWriteTimeUtc(dbPath) >= perfCutoffUtc && samples.Count < 24;
             string stepsQuery = needPerfPayload
-                ? "SELECT CASE WHEN length(metadata) <= 65536 THEN metadata ELSE NULL END, status, CASE WHEN length(step_payload) <= 1048576 THEN step_payload ELSE NULL END FROM steps WHERE step_type = 15 ORDER BY idx"
-                : "SELECT CASE WHEN length(metadata) <= 65536 THEN metadata ELSE NULL END, status, NULL FROM steps WHERE step_type = 15 ORDER BY idx";
+                ? "SELECT idx, CASE WHEN length(metadata) <= 65536 THEN metadata ELSE NULL END, status, CASE WHEN length(step_payload) <= 1048576 THEN step_payload ELSE NULL END FROM steps WHERE step_type = 15 ORDER BY idx"
+                : "SELECT idx, CASE WHEN length(metadata) <= 65536 THEN metadata ELSE NULL END, status, NULL FROM steps WHERE step_type = 15 ORDER BY idx";
             IntPtr stmt = IntPtr.Zero;
-            List<Tuple<long?, bool>> stepRecords = new List<Tuple<long?, bool>>();
+            List<StepRecord> stepRecords = new List<StepRecord>();
             if (Prepare(db, stepsQuery, -1, out stmt, IntPtr.Zero) == 0) {
                 while (Step(stmt) == 100) {
-                    byte[] meta = ReadBlob(stmt, 0);
-                    long status = ColumnInt64(stmt, 1);
-                    byte[] payload = ReadBlob(stmt, 2);
+                    long sIdx = ColumnInt64(stmt, 0);
+                    byte[] meta = ReadBlob(stmt, 1);
+                    long status = ColumnInt64(stmt, 2);
+                    byte[] payload = ReadBlob(stmt, 3);
 
                     long? ts = null;
                     if (meta != null) {
@@ -353,16 +561,15 @@ public class NativeTokenScanner {
                             }
                         }
                     }
-                    stepRecords.Add(new Tuple<long?, bool>(ts, textComplete));
+                    stepRecords.Add(new StepRecord { idx = sIdx, ts = ts, textComplete = textComplete });
                 }
                 Finalize(stmt);
             }
 
             // Read gen_metadata
+            List<Tuple<long, bool, byte[], long?>> genEntries = new List<Tuple<long, bool, byte[], long?>>();
             if (Prepare(db, "SELECT idx, data, length(data) FROM gen_metadata WHERE data IS NOT NULL ORDER BY idx", -1, out stmt, IntPtr.Zero) == 0) {
-                int ordinal = 0;
                 while (Step(stmt) == 100) {
-                    int curOrdinal = ordinal++;
                     long genIdx = ColumnInt64(stmt, 0);
                     bool isArchived = archivedIds != null && archivedIds.Contains(genIdx);
                     if (!isArchived) totalGenerationsScanned++;
@@ -370,75 +577,89 @@ public class NativeTokenScanner {
                     long blobSize = ColumnInt64(stmt, 2);
                     if (blobSize > 64 * 1024 * 1024) {
                         if (!isArchived) skippedLarge++;
+                        genEntries.Add(new Tuple<long, bool, byte[], long?>(genIdx, isArchived, null, null));
                         continue;
                     }
                     byte[] blob = ReadBlob(stmt, 1);
                     if (blob == null) continue;
-
-                    long? stepTs = null;
-                    bool isComplete = false;
-                    if (curOrdinal < stepRecords.Count) {
-                        stepTs = stepRecords[curOrdinal].Item1;
-                        isComplete = stepRecords[curOrdinal].Item2;
-                    }
-
                     byte[] wrapped = GetBytesField(1, blob);
-                    if (wrapped == null) continue;
-
-                    // Performance sample
-                    if (isComplete && stepTs.HasValue) {
-                        byte[] usage = GetBytesField(4, wrapped);
-                        if (usage != null) {
-                            ulong? bodyTokens = GetVarintField(10, usage);
-                            double? firstTextSec = GetDuration(GetBytesField(11, wrapped));
-                            double? streamSec = GetDuration(GetBytesField(12, wrapped));
-                            if (bodyTokens.HasValue && bodyTokens.Value >= 100 && streamSec.HasValue && streamSec.Value >= 1.0 && firstTextSec.HasValue) {
-                                string model = GetStringField(19, wrapped) ?? GetStringField(21, wrapped);
-                                if (model != null) {
-                                    samples.Add(new Sample {
-                                        model = model,
-                                        source = source,
-                                        timestamp = stepTs.Value,
-                                        first_text_seconds = firstTextSec.Value,
-                                        body_tokens_per_second = (double)bodyTokens.Value / streamSec.Value
-                                    });
-                                }
-                            }
-                        }
+                    long? embTs = null;
+                    if (wrapped != null) {
+                        byte[] timing = GetBytesField(9, wrapped);
+                        byte[] t4 = timing != null ? GetBytesField(4, timing) : null;
+                        ulong? rawEmbTs = t4 != null ? GetVarintField(1, t4) : null;
+                        if (rawEmbTs.HasValue && rawEmbTs.Value > 0) embTs = (long)rawEmbTs.Value;
                     }
+                    genEntries.Add(new Tuple<long, bool, byte[], long?>(genIdx, isArchived, wrapped, embTs));
+                }
+                Finalize(stmt);
+            }
 
-                    if (isArchived) continue;
+            int stepCursor = 0;
+            for (int gi = 0; gi < genEntries.Count; gi++) {
+                var ge = genEntries[gi];
+                long genIdx = ge.Item1;
+                bool isArchived = ge.Item2;
+                byte[] wrapped = ge.Item3;
+                long? embTs = ge.Item4;
+                if (wrapped == null) continue;
 
-                    // Generation Event
-                    byte[] genUsage = GetBytesField(4, wrapped);
-                    if (genUsage != null) {
-                        ulong sysPrompt = GetVarintField(1, genUsage) ?? 0;
-                        ulong rawInp = GetVarintField(2, genUsage) ?? 0;
-                        ulong outTok = GetVarintField(3, genUsage) ?? 0;
-                        ulong cacheTok = GetVarintField(5, genUsage) ?? 0;
-                        ulong inpTok = sysPrompt + rawInp;
-                        bool generated = rawInp != 0 || outTok != 0 || cacheTok != 0;
-                        string modelId = GetStringField(19, wrapped);
-                        string label = GetStringField(21, wrapped);
-                        if (generated) {
-                            byte[] timing = GetBytesField(9, wrapped);
-                            byte[] t4 = timing != null ? GetBytesField(4, timing) : null;
-                            ulong? embTs = t4 != null ? GetVarintField(1, t4) : null;
-                            long? ts = (embTs.HasValue && embTs.Value > 0) ? (long)embTs.Value : stepTs;
-                            if (ts.HasValue && ts.Value >= start30Sec) {
-                                events.Add(new Event {
-                                    model = modelId ?? label ?? "未知模型",
-                                    input_tokens = inpTok,
-                                    output_tokens = outTok,
-                                    cached_tokens = cacheTok,
-                                    total_tokens = inpTok + cacheTok + outTok,
-                                    timestamp_seconds = ts.Value
+                long? nextEmbTs = (gi + 1 < genEntries.Count) ? genEntries[gi + 1].Item4 : null;
+                StepRecord matchedStep = FindBestStepMatch(stepRecords, genIdx, embTs, ref stepCursor, nextEmbTs);
+                long? stepTs = matchedStep != null ? matchedStep.ts : null;
+                bool isComplete = matchedStep != null && matchedStep.textComplete;
+
+                // Performance sample
+                if (isComplete && stepTs.HasValue) {
+                    byte[] usage = GetBytesField(4, wrapped);
+                    if (usage != null) {
+                        ulong? bodyTokens = GetVarintField(10, usage);
+                        double? firstTextSec = GetDuration(GetBytesField(11, wrapped));
+                        double? streamSec = GetDuration(GetBytesField(12, wrapped));
+                        if (bodyTokens.HasValue && bodyTokens.Value >= 100 && streamSec.HasValue && streamSec.Value >= 1.0 && firstTextSec.HasValue) {
+                            string model = GetStringField(19, wrapped) ?? GetStringField(21, wrapped);
+                            if (model != null) {
+                                samples.Add(new Sample {
+                                    model = model,
+                                    source = source,
+                                    timestamp = stepTs.Value,
+                                    first_text_seconds = firstTextSec.Value,
+                                    body_tokens_per_second = (double)bodyTokens.Value / streamSec.Value
                                 });
                             }
                         }
                     }
                 }
-                Finalize(stmt);
+
+                if (isArchived) continue;
+
+                // Generation Event
+                byte[] genUsage = GetBytesField(4, wrapped);
+                if (genUsage != null) {
+                    ulong sysPrompt = GetVarintField(1, genUsage) ?? 0;
+                    ulong rawInp = GetVarintField(2, genUsage) ?? 0;
+                    ulong outTok = GetVarintField(3, genUsage) ?? 0;
+                    ulong cacheTok = GetVarintField(5, genUsage) ?? 0;
+                    ulong inpTok = sysPrompt + rawInp;
+                    bool generated = rawInp != 0 || outTok != 0 || cacheTok != 0;
+                    string modelId = GetStringField(19, wrapped);
+                    string label = GetStringField(21, wrapped);
+                    if (generated) {
+                        long? ts = embTs ?? stepTs;
+                        if (ts.HasValue && ts.Value > 0) {
+                            string mName = modelId ?? label ?? "未知模型";
+                            events.Add(new Event {
+                                model = mName,
+                                input_tokens = inpTok,
+                                output_tokens = outTok,
+                                cached_tokens = cacheTok,
+                                total_tokens = inpTok + cacheTok + outTok,
+                                timestamp_seconds = ts.Value,
+                                cost = ComputeEventCost(mName, inpTok, outTok, cacheTok, pricingCache, customSorted, defaultSorted)
+                            });
+                        }
+                    }
+                }
             }
             Close(db);
         }
@@ -494,6 +715,7 @@ public class NativeTokenScanner {
         long lastAct = 0;
 
         foreach (var e in events) {
+            if (e.timestamp_seconds < start30Sec || e.timestamp_seconds > todayEndSec) continue;
             DateTime dt = DateTimeOffset.FromUnixTimeSeconds(e.timestamp_seconds).ToLocalTime().DateTime;
             DateTime date = dt.Date;
             if (date < d30Start || date > todayDate) continue;
@@ -534,8 +756,8 @@ public class NativeTokenScanner {
         }
 
         Func<Totals, string> toJson = t => string.Format(System.Globalization.CultureInfo.InvariantCulture,
-            "{{\"input_tokens\":{0},\"output_tokens\":{1},\"cached_tokens\":{2},\"total_tokens\":{3},\"request_count\":{4}}}",
-            t.input_tokens, t.output_tokens, t.cached_tokens, t.total_tokens, t.request_count);
+            "{{\"input_tokens\":{0},\"output_tokens\":{1},\"cached_tokens\":{2},\"total_tokens\":{3},\"request_count\":{4},\"cost\":{5:F6}}}",
+            t.input_tokens, t.output_tokens, t.cached_tokens, t.total_tokens, t.request_count, t.cost);
 
         Func<Dictionary<string, Totals>, string> modelsToJson = dict => {
             List<KeyValuePair<string, Totals>> list = new List<KeyValuePair<string, Totals>>(dict);
@@ -543,8 +765,8 @@ public class NativeTokenScanner {
             List<string> parts = new List<string>();
             foreach (var kvp in list) {
                 parts.Add(string.Format(System.Globalization.CultureInfo.InvariantCulture,
-                    "{{\"model\":{0},\"input_tokens\":{1},\"output_tokens\":{2},\"cached_tokens\":{3},\"total_tokens\":{4},\"request_count\":{5}}}",
-                    EscapeJson(kvp.Key), kvp.Value.input_tokens, kvp.Value.output_tokens, kvp.Value.cached_tokens, kvp.Value.total_tokens, kvp.Value.request_count));
+                    "{{\"model\":{0},\"input_tokens\":{1},\"output_tokens\":{2},\"cached_tokens\":{3},\"total_tokens\":{4},\"request_count\":{5},\"cost\":{6:F6}}}",
+                    EscapeJson(kvp.Key), kvp.Value.input_tokens, kvp.Value.output_tokens, kvp.Value.cached_tokens, kvp.Value.total_tokens, kvp.Value.request_count, kvp.Value.cost));
             }
             return "[" + string.Join(",", parts.ToArray()) + "]";
         };
@@ -552,20 +774,28 @@ public class NativeTokenScanner {
         List<string> dailyList = new List<string>();
         foreach (var kvp in daily) {
             dailyList.Add(string.Format(System.Globalization.CultureInfo.InvariantCulture,
-                "{{\"date\":\"{0}\",\"input_tokens\":{1},\"output_tokens\":{2},\"cached_tokens\":{3},\"total_tokens\":{4},\"request_count\":{5}}}",
-                kvp.Key, kvp.Value.input_tokens, kvp.Value.output_tokens, kvp.Value.cached_tokens, kvp.Value.total_tokens, kvp.Value.request_count));
+                "{{\"date\":\"{0}\",\"input_tokens\":{1},\"output_tokens\":{2},\"cached_tokens\":{3},\"total_tokens\":{4},\"request_count\":{5},\"cost\":{6:F6}}}",
+                kvp.Key, kvp.Value.input_tokens, kvp.Value.output_tokens, kvp.Value.cached_tokens, kvp.Value.total_tokens, kvp.Value.request_count, kvp.Value.cost));
         }
 
         List<string> hourlyList = new List<string>();
         foreach (var kvp in hourly) {
             hourlyList.Add(string.Format(System.Globalization.CultureInfo.InvariantCulture,
-                "{{\"hour\":\"{0}\",\"input_tokens\":{1},\"output_tokens\":{2},\"cached_tokens\":{3},\"total_tokens\":{4},\"request_count\":{5}}}",
-                kvp.Key, kvp.Value.input_tokens, kvp.Value.output_tokens, kvp.Value.cached_tokens, kvp.Value.total_tokens, kvp.Value.request_count));
+                "{{\"hour\":\"{0}\",\"input_tokens\":{1},\"output_tokens\":{2},\"cached_tokens\":{3},\"total_tokens\":{4},\"request_count\":{5},\"cost\":{6:F6}}}",
+                kvp.Key, kvp.Value.input_tokens, kvp.Value.output_tokens, kvp.Value.cached_tokens, kvp.Value.total_tokens, kvp.Value.request_count, kvp.Value.cost));
+        }
+
+        List<string> allEventsList = new List<string>(events.Count);
+        foreach (var ev in events) {
+            allEventsList.Add(string.Format(System.Globalization.CultureInfo.InvariantCulture,
+                "{{\"model\":{0},\"input_tokens\":{1},\"output_tokens\":{2},\"cached_tokens\":{3},\"total_tokens\":{4},\"timestamp_seconds\":{5},\"cost\":{6:F6}}}",
+                EscapeJson(ev.model), ev.input_tokens, ev.output_tokens, ev.cached_tokens, ev.total_tokens, ev.timestamp_seconds, ev.cost));
         }
 
         StringBuilder sb = new StringBuilder();
         sb.Append("{");
         sb.Append("\"recent_performance\":" + perfJson + ",");
+        sb.Append("\"all_events\":[" + string.Join(",", allEventsList.ToArray()) + "],");
         sb.Append("\"today\":" + toJson(todayTot) + ",");
         sb.Append("\"yesterday\":" + toJson(yestTot) + ",");
         sb.Append("\"last_3_days\":" + toJson(d3Tot) + ",");
@@ -587,9 +817,50 @@ public class NativeTokenScanner {
 
     private static string EscapeJson(string s) {
         if (s == null) return "\"\"";
-        return "\"" + s.Replace("\\", "\\\\").Replace("\"", "\\\"").Replace("\n", "\\n").Replace("\r", "\\r") + "\"";
+        StringBuilder sb = new StringBuilder(s.Length + 8);
+        sb.Append('"');
+        foreach (char c in s) {
+            switch (c) {
+                case '\\': sb.Append("\\\\"); break;
+                case '"': sb.Append("\\\""); break;
+                case '\b': sb.Append("\\b"); break;
+                case '\f': sb.Append("\\f"); break;
+                case '\n': sb.Append("\\n"); break;
+                case '\r': sb.Append("\\r"); break;
+                case '\t': sb.Append("\\t"); break;
+                default:
+                    if (c < 0x20) {
+                        sb.AppendFormat(System.Globalization.CultureInfo.InvariantCulture, "\\u{0:x4}", (int)c);
+                    } else {
+                        sb.Append(c);
+                    }
+                    break;
+            }
+        }
+        sb.Append('"');
+        return sb.ToString();
     }
 }
 "@
 
-[NativeTokenScanner]::GetStatsJson()
+$customPricingDict = New-Object 'System.Collections.Generic.Dictionary[string, double[]]'
+$pricingDir = if ($env:ANTIGRAVITY_APP_DATA_DIR) { $env:ANTIGRAVITY_APP_DATA_DIR } else { Join-Path (Join-Path $env:USERPROFILE '.gemini') 'antigravity' }
+$pricingPath = Join-Path $pricingDir 'pricing_config.json'
+if (Test-Path -LiteralPath $pricingPath) {
+    try {
+        $cfg = Get-Content -LiteralPath $pricingPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        if ($cfg -and $cfg.rates) {
+            foreach ($prop in $cfg.rates.PSObject.Properties) {
+                $r = $prop.Value
+                if ($null -ne $r) {
+                    $inp = if ($null -ne $r.input -and [double]$r.input -ge 0) { [double]$r.input } else { 0.0 }
+                    $out = if ($null -ne $r.output -and [double]$r.output -ge 0) { [double]$r.output } else { 0.0 }
+                    $cac = if ($null -ne $r.cached -and [double]$r.cached -ge 0) { [double]$r.cached } else { 0.0 }
+                    $customPricingDict[$prop.Name] = [double[]]@($inp, $out, $cac)
+                }
+            }
+        }
+    } catch {}
+}
+
+[NativeTokenScanner]::GetStatsJson($customPricingDict)
