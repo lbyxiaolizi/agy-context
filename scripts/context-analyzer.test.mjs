@@ -392,20 +392,23 @@ test('context-unlocker supports presets (including dynamic) and isolated binary 
     const beforeStatus = await unlocker.getOverallUnlockStatus({ forceRefresh: true });
     assert.equal(beforeStatus.activePreset, 'dynamic');
     assert.equal(beforeStatus.targetLimit, null);
-    assert.equal(beforeStatus.desktop?.exists, true);
-    assert.equal(beforeStatus.desktop?.supported, true);
-    assert.equal(beforeStatus.desktop?.isUnlocked, false);
-    assert.equal(beforeStatus.desktop?.isOfficialUnpatched, true);
+    assert.equal(beforeStatus.desktop, null);
+    const customBefore = beforeStatus.targets?.find((t) => t.targetId === 'custom');
+    assert.equal(customBefore?.exists, true);
+    assert.equal(customBefore?.supported, true);
+    assert.equal(customBefore?.isUnlocked, false);
+    assert.equal(customBefore?.isOfficialUnpatched, true);
 
-    const applied = await unlocker.applyUnlock('desktop');
+    const applied = await unlocker.applyUnlock('custom');
     assert.equal(applied.success, true);
 
     const unlockedStatus = await unlocker.getOverallUnlockStatus({ forceRefresh: true });
-    assert.equal(unlockedStatus.desktop?.isUnlocked, true);
-    assert.equal(unlockedStatus.desktop?.mode, 'dynamic');
-    assert.equal(unlockedStatus.desktop?.hasBackup, true);
+    const customUnlocked = unlockedStatus.targets?.find((t) => t.targetId === 'custom');
+    assert.equal(customUnlocked?.isUnlocked, true);
+    assert.equal(customUnlocked?.mode, 'dynamic');
+    assert.equal(customUnlocked?.hasBackup, true);
 
-    const restored = await unlocker.restoreOriginal('desktop');
+    const restored = await unlocker.restoreOriginal('custom');
     assert.equal(restored.success, true);
     assert.equal(Buffer.compare(fs.readFileSync(binPath), origBytes), 0);
     assert.deepEqual(unlocker.getSavedPreset(), { preset: '256k', targetLimit: 256000 });
