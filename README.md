@@ -103,7 +103,8 @@ chmod +x install.sh && ./install.sh
 * **macOS / Linux**：`./uninstall.sh`
 * **Windows (PowerShell)**：`.\uninstall.ps1`
 
-卸载流程会先安全停止后台 Sidecar 进程，再删除插件目录、遗留 sidecar 目录、运行时状态标志并清理 `config.json` 注册项，最后调用 `RefreshMcpServers` 刷新 MCP 列表。  
+卸载流程会先安全停止后台 Sidecar 进程，再删除插件目录、遗留 sidecar 目录、运行时状态标志并清理 `config.json` 注册项，最后调用 `RefreshMcpServers` 刷新 MCP 列表。
+
 用户持久化数据（账号保险箱与 Token 索引 `~/.gemini/antigravity/plugin_data/agy-context`）以及内核原始备份（`~/.gemini/agy-context-backups`）默认保留以防数据或恢复基线丢失，脚本结束时会提示具体路径以便按需手动清理。
 
 ---

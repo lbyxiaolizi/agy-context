@@ -262,20 +262,23 @@ export function markTaskRead(conversationId, updateTimeMs = Date.now()) {
   });
 }
 
+function applyBulkDismissedItems(items = []) {
+  const map = readDismissedMap();
+  const now = Date.now();
+  let count = 0;
+  for (const item of (Array.isArray(items) ? items : [])) {
+    const targetId = item?.id || item?.conversationId;
+    if (!targetId || typeof targetId !== 'string') continue;
+    const ts = Number(item.updateTimeMs) || now;
+    map[targetId] = Math.max(ts, Number(map[targetId]) || 0);
+    count++;
+  }
+  writeDismissedMap(map);
+  return { success: true, count };
+}
+
 export function markAllTasksRead(items = []) {
-  return withDismissedLockSync(() => {
-    const map = readDismissedMap();
-    const now = Date.now();
-    let count = 0;
-    for (const item of items) {
-      if (!item?.id) continue;
-      const ts = Number(item.updateTimeMs) || now;
-      map[item.id] = Math.max(ts, Number(map[item.id]) || 0);
-      count++;
-    }
-    writeDismissedMap(map);
-    return { success: true, count };
-  });
+  return withDismissedLockSync(() => applyBulkDismissedItems(items));
 }
 
 export async function markTaskReadAsync(conversationId, updateTimeMs = Date.now()) {
@@ -292,40 +295,45 @@ export async function markTaskReadAsync(conversationId, updateTimeMs = Date.now(
 }
 
 export async function markAllTasksReadAsync(items = []) {
-  return withDismissedLockAsync(() => {
-    const map = readDismissedMap();
-    const now = Date.now();
-    let count = 0;
-    for (const item of items) {
-      if (!item?.id) continue;
-      const ts = Number(item.updateTimeMs) || now;
-      map[item.id] = Math.max(ts, Number(map[item.id]) || 0);
-      count++;
-    }
-    writeDismissedMap(map);
-    return { success: true, count };
-  });
+  return withDismissedLockAsync(() => applyBulkDismissedItems(items));
 }
 
 let inflightApiFetch = null;
 let inflightApiPageSize = 0;
-let cachedApiList = { ts: 0, pageSize: 0, data: null };
+let inflightApiForce = false;
+let inflightApiEnvSig = '';
+let apiFetchGen = 0;
+let cachedApiList = { ts: 0, pageSize: 0, gen: 0, envSig: '', data: null };
 const API_CACHE_TTL_MS = 3000;
 
 /**
  * Call official Connect HTTP+JSON ConversationService/ListConversations
- * @param {{ pageSize?: number }} [options]
+ * @param {{ pageSize?: number, force?: boolean }} [options]
  * @returns {Promise<Array|null>}
  */
-async function fetchConversationsViaApi({ pageSize = 60 } = {}) {
+async function fetchConversationsViaApi({ pageSize = 60, force = false } = {}) {
   const reqPageSize = Math.max(1, Number(pageSize) || 60);
+  const isForced = Boolean(force);
+  const envSig = `${process.env.ANTIGRAVITY_LS_ADDRESS || ''}|${process.env.ANTIGRAVITY_CSRF_TOKEN || ''}|${process.env.ANTIGRAVITY_APP_DATA_DIR || ''}`;
   const now = Date.now();
-  if (cachedApiList.data && (now - cachedApiList.ts) < API_CACHE_TTL_MS && cachedApiList.pageSize >= reqPageSize) {
+  if (
+    !isForced &&
+    cachedApiList.data &&
+    cachedApiList.envSig === envSig &&
+    (now - cachedApiList.ts) < API_CACHE_TTL_MS &&
+    cachedApiList.pageSize >= reqPageSize
+  ) {
     return cachedApiList.data;
   }
-  if (inflightApiFetch && inflightApiPageSize >= reqPageSize) {
+  if (
+    inflightApiFetch &&
+    inflightApiEnvSig === envSig &&
+    inflightApiPageSize >= reqPageSize &&
+    (!isForced || inflightApiForce)
+  ) {
     return inflightApiFetch;
   }
+  const myGen = ++apiFetchGen;
 
   const callCandidate = (cand) => new Promise((resolve) => {
     const body = JSON.stringify({ pageSize: reqPageSize, includeArchived: false });
@@ -368,10 +376,11 @@ async function fetchConversationsViaApi({ pageSize = 60 } = {}) {
   });
 
   const commitApiCache = (resList) => {
+    if (myGen < cachedApiList.gen && cachedApiList.envSig === envSig) return;
     const tsNow = Date.now();
-    const expired = !cachedApiList.data || (tsNow - cachedApiList.ts) >= API_CACHE_TTL_MS;
-    if (expired || reqPageSize >= cachedApiList.pageSize) {
-      cachedApiList = { ts: tsNow, pageSize: reqPageSize, data: resList };
+    const expired = !cachedApiList.data || cachedApiList.envSig !== envSig || (tsNow - cachedApiList.ts) >= API_CACHE_TTL_MS;
+    if (isForced || expired || reqPageSize >= cachedApiList.pageSize) {
+      cachedApiList = { ts: tsNow, pageSize: reqPageSize, gen: myGen, envSig, data: resList };
     }
   };
 
@@ -397,7 +406,7 @@ async function fetchConversationsViaApi({ pageSize = 60 } = {}) {
         }
       }
 
-      const auth = await getLanguageServerAuth();
+      const auth = await getLanguageServerAuth(isForced);
       for (const c of (auth?.candidates || [])) {
         const res = await callCandidate({
           hostname: '127.0.0.1',
@@ -415,12 +424,16 @@ async function fetchConversationsViaApi({ pageSize = 60 } = {}) {
       if (inflightApiFetch === work) {
         inflightApiFetch = null;
         inflightApiPageSize = 0;
+        inflightApiForce = false;
+        inflightApiEnvSig = '';
       }
     }
   })();
 
   inflightApiFetch = work;
   inflightApiPageSize = reqPageSize;
+  inflightApiForce = isForced;
+  inflightApiEnvSig = envSig;
   return work;
 }
 
@@ -923,12 +936,12 @@ export function extractTaskProgress(conversationId) {
 
 /**
  * List monitored tasks (running + completed unread) and recent session index.
- * @param {{ sessionLimit?: number }} [options]
+ * @param {{ sessionLimit?: number, force?: boolean }} [options]
  */
-export async function getTaskMonitorData({ sessionLimit = 60 } = {}) {
+export async function getTaskMonitorData({ sessionLimit = 60, force = false } = {}) {
   const requestedLimit = Math.max(1, Math.min(200, Number(sessionLimit) || 60));
   const apiPageSize = Math.max(60, requestedLimit);
-  const apiConversations = await fetchConversationsViaApi({ pageSize: apiPageSize });
+  const apiConversations = await fetchConversationsViaApi({ pageSize: apiPageSize, force: Boolean(force) });
   const summaryData = readConversationSummaries(Math.max(requestedLimit, 120));
 
   const dismissedMap = readDismissedMap();

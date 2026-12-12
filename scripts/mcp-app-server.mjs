@@ -315,6 +315,7 @@ const TOOLS = [
           items: {
             type: 'object',
             properties: {
+              id: { type: 'string' },
               conversationId: { type: 'string' },
               updateTimeMs: { type: 'number' }
             }
@@ -864,8 +865,11 @@ async function handleToolCall(name, args = {}, { progressToken } = {}) {
       }
 
       case 'app_mark_task_read': {
+        const items = Array.isArray(args.items)
+          ? args.items.map(item => (item && typeof item === 'object' ? { ...item } : item))
+          : [];
         const reqBody = args.all
-          ? { all: true, items: Array.isArray(args.items) ? args.items : [] }
+          ? { all: true, items }
           : { conversationId: args.conversationId, updateTimeMs: args.updateTimeMs };
         const res = await callSidecarApiDetailed('/api/tasks/read', {
           method: 'POST',
@@ -1195,6 +1199,9 @@ async function handleToolCall(name, args = {}, { progressToken } = {}) {
             },
             { allowSelfRespawn: false }
           );
+          if (result && result.success === false) {
+            return toolError(result.error || result.message || 'Update failed.');
+          }
           warmCache.heatmap = null;
           warmCache.tasks = null;
           warmCache.accounts = null;
@@ -1347,7 +1354,7 @@ async function handleToolCall(name, args = {}, { progressToken } = {}) {
         const summary = {
           conversationId: resolved.resolvedId,
           title: data.meta?.title || resolved.resolvedId || 'Active Session',
-          model: ov.modelName || data.meta?.modelName || '',
+          model: data.meta?.model || ov.modelName || data.meta?.modelName || '',
           currentTotalContext: ov.currentTotalContext ?? 0,
           effectiveLimit: ov.effectiveLimit ?? null,
           usagePercent: ov.usagePercent ?? 0,
@@ -1360,8 +1367,8 @@ async function handleToolCall(name, args = {}, { progressToken } = {}) {
           breakdown: data.breakdown || null,
           performance: data.performance
             ? {
-                avgLatencySec: data.performance.avgLatencySec ?? null,
-                avgThroughputTps: data.performance.avgThroughputTps ?? null,
+                avgLatencySec: data.performance.latency?.avgSeconds ?? data.performance.avgLatencySec ?? null,
+                avgThroughputTps: data.performance.bodySpeed?.median ?? data.performance.totalSpeed?.avg ?? data.performance.avgThroughputTps ?? null,
                 compactionCount: Array.isArray(data.compactions) ? data.compactions.length : 0
               }
             : null
@@ -1386,22 +1393,30 @@ async function handleToolCall(name, args = {}, { progressToken } = {}) {
         } else {
           raw = await analyzeGlobalTokensAsync(range, { start, end, force: false });
         }
+        const parseCount = (v) => {
+          if (typeof v === 'number') return Number.isFinite(v) ? v : 0;
+          const n = Number(String(v || '0').replace(/,/g, '').trim());
+          return Number.isFinite(n) ? n : 0;
+        };
         const summary = {
           range: raw?.range || range,
           startDate: raw?.startDate || start || null,
           endDate: raw?.endDate || end || null,
           totalTokens: raw?.totalTokens || null,
-          cost: raw?.cost || null,
+          cost: raw?.costEstimate || raw?.cost || null,
+          requests: raw?.costEstimate?.requests || raw?.requests || null,
           cacheHitRatio: raw?.cacheHitRatio ?? raw?.totals?.cacheHitRatio ?? null,
           sessionCount: raw?.sessionCount ?? raw?.totals?.sessionCount ?? null,
           models: Array.isArray(raw?.models)
             ? raw.models.slice(0, 10).map(m => ({
                 model: m.model || m.name || 'unknown',
-                totalTokens: m.totalTokens ?? m.total_tokens ?? 0,
-                inputTokens: m.inputTokens ?? m.input_tokens ?? 0,
-                outputTokens: m.outputTokens ?? m.output_tokens ?? 0,
-                cachedTokens: m.cachedTokens ?? m.cached_tokens ?? 0,
-                cost: m.cost ?? null
+                totalTokens: m.rawTotal ?? m.totalTokens ?? m.total_tokens ?? 0,
+                inputTokens: m.rawInput ?? parseCount(m.inputTokens ?? m.input_tokens ?? m.input),
+                outputTokens: m.rawOutput ?? parseCount(m.outputTokens ?? m.output_tokens ?? m.output),
+                cachedTokens: m.rawCache ?? parseCount(m.cachedTokens ?? m.cached_tokens ?? m.cache),
+                requests: m.requests ?? 0,
+                isPriced: m.isPriced !== false,
+                cost: m.rawCost ?? m.cost ?? null
               }))
             : []
         };
@@ -1413,39 +1428,60 @@ async function handleToolCall(name, args = {}, { progressToken } = {}) {
         const payload = await fetchAccountsQuotaPayload(Boolean(args.force));
         const rawQuota = payload?.quota || {};
         const rawAccounts = Array.isArray(payload?.accounts?.accounts) ? payload.accounts.accounts : [];
+        const rawGroups = Array.isArray(rawQuota.quotaGroups)
+          ? rawQuota.quotaGroups
+          : (Array.isArray(rawQuota.groups) ? rawQuota.groups : []);
+        const sanitizeWindow = (w, capped = false) => w ? {
+          remainingPercent: capped ? 0 : (w.effectivePercent ?? w.remainingPercent ?? null),
+          resetTime: w.resetTime || null,
+          isExhausted: Boolean(capped || w.isExhausted),
+          isEstimatedReset: Boolean(w.isEstimatedReset)
+        } : null;
         const sanitized = {
           quota: {
             available: Boolean(rawQuota.available),
-            stale: Boolean(rawQuota.stale),
-            source: rawQuota.source || null,
+            stale: Boolean(rawQuota.fromDiskCache || rawQuota.stale),
+            source: rawQuota.quotaSource || rawQuota.source || null,
             account: rawQuota.account
               ? {
                   email: rawQuota.account.email || '',
-                  tier: rawQuota.account.tier || rawQuota.account.plan || ''
+                  tier: rawQuota.account.planName || rawQuota.account.planTier || rawQuota.account.tier || rawQuota.account.plan || ''
                 }
               : null,
-            groups: Array.isArray(rawQuota.groups)
-              ? rawQuota.groups.map(g => ({
-                  id: g.id || g.label || '',
-                  label: g.label || g.id || '',
-                  remainingPercent: g.effectivePercent ?? g.remainingPercent ?? null,
-                  resetTime: g.resetTime || null,
-                  isEstimatedReset: Boolean(g.isEstimatedReset),
-                  cappedByWeekly: Boolean(g.cappedByWeekly)
-                }))
-              : [],
+            groups: rawGroups.map(g => {
+              const cappedByWeekly = Boolean(
+                g.cappedByWeekly ||
+                g.fiveHour?.cappedByWeekly ||
+                (g.weekly && !g.weekly.isEstimatedReset && typeof g.weekly.remainingPercent === 'number' && g.weekly.remainingPercent <= 0)
+              );
+              const fiveHour = sanitizeWindow(g.fiveHour, cappedByWeekly);
+              const weekly = sanitizeWindow(g.weekly, false);
+              const primaryWin = fiveHour || weekly || g;
+              return {
+                id: g.key || g.id || g.label || g.title || '',
+                label: g.title || g.label || g.key || g.id || '',
+                remainingPercent: primaryWin === g
+                  ? (g.effectivePercent ?? g.remainingPercent ?? null)
+                  : (primaryWin.remainingPercent ?? null),
+                resetTime: primaryWin.resetTime || null,
+                isEstimatedReset: Boolean(primaryWin.isEstimatedReset),
+                cappedByWeekly,
+                ...(fiveHour ? { fiveHour } : {}),
+                ...(weekly ? { weekly } : {})
+              };
+            }),
             error: rawQuota.available ? null : (rawQuota.error || null)
           },
           accounts: {
-            activeAccountId: payload?.accounts?.activeAccountId || null,
+            activeAccountId: rawAccounts.find(a => a.isCurrent)?.id || payload?.accounts?.activeAccountId || null,
             count: rawAccounts.length,
             list: rawAccounts.map(a => ({
               id: a.id || '',
               email: a.email || '',
               alias: a.alias || '',
               isCurrent: Boolean(a.isCurrent),
-              tier: a.tier || '',
-              minQuotaPercent: a.minQuotaPercent ?? null
+              tier: a.planName || a.planTier || a.tier || '',
+              minQuotaPercent: a.effectiveQuota?.minRemainingPercent ?? a.lastQuota?.minRemainingPercent ?? a.minQuotaPercent ?? null
             }))
           }
         };

@@ -35,6 +35,7 @@ import {
   getTaskMonitorData,
   markTaskRead,
   markAllTasksRead,
+  markAllTasksReadAsync,
   getActivityHeatmapAsync
 } from './task-monitor.mjs';
 import {
@@ -948,6 +949,133 @@ test('task-monitor handles >512KB incremental transcript progress, killed filter
       assert.equal(hm.spanDays, 30);
     });
   } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('task-monitor markAllTasksRead/Async supports id & conversationId and getTaskMonitorData force bypasses API/inflight caches', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-taskmon-force-'));
+  const appDir = path.join(root, 'app');
+  const pluginDir = path.join(root, 'plugin');
+  fs.mkdirSync(appDir, { recursive: true });
+
+  const nowIso = new Date().toISOString();
+  let apiCalls = 0;
+  let activeConvs = [
+    { id: 'conv-v1', state: { runState: 'RUN_STATE_RUNNING', updateTime: nowIso }, metadata: { createTime: nowIso } }
+  ];
+  let holdNextGate = null;
+
+  const srv = http.createServer((req, res) => {
+    req.resume();
+    if (req.url === '/product.v1.ConversationService/ListConversations') {
+      apiCalls += 1;
+      const callNum = apiCalls;
+      const respond = (convs) => {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ conversations: convs }));
+      };
+      if (holdNextGate && callNum === holdNextGate.callNum) {
+        holdNextGate.onHit(respond);
+        return;
+      }
+      respond(activeConvs);
+      return;
+    }
+    res.writeHead(404);
+    res.end('{}');
+  });
+
+  await new Promise(r => srv.listen(0, '127.0.0.1', r));
+  const addr = srv.address();
+
+  try {
+    await withEnv({
+      ANTIGRAVITY_APP_DATA_DIR: appDir,
+      AGY_CONTEXT_PLUGIN_DATA_DIR: pluginDir,
+      AGY_CONTEXT_TEST_MODE: '1',
+      ANTIGRAVITY_LS_ADDRESS: `127.0.0.1:${addr.port}`,
+      ANTIGRAVITY_CSRF_TOKEN: 'csrf-force-1'
+    }, async () => {
+      // 1. Both sync and async bulk mark-read accept { conversationId } and { id }
+      const rSync = markAllTasksRead([
+        { conversationId: 'conv-cid-1', updateTimeMs: 100001 },
+        { id: 'conv-id-1', updateTimeMs: 100002 },
+        { updateTimeMs: 100003 }
+      ]);
+      assert.equal(rSync.success, true);
+      assert.equal(rSync.count, 2);
+
+      const rAsync = await markAllTasksReadAsync([
+        { conversationId: 'conv-cid-2', updateTimeMs: 200001 },
+        { id: 'conv-id-2', updateTimeMs: 200002 }
+      ]);
+      assert.equal(rAsync.success, true);
+      assert.equal(rAsync.count, 2);
+
+      const dismissed = JSON.parse(fs.readFileSync(path.join(pluginDir, 'dismissed-unread.json'), 'utf8'));
+      assert.equal(dismissed['conv-cid-1'], 100001);
+      assert.equal(dismissed['conv-id-1'], 100002);
+      assert.equal(dismissed['conv-cid-2'], 200001);
+      assert.equal(dismissed['conv-id-2'], 200002);
+
+      // 2. Initial fetch caches API list for 3s; force: true bypasses cachedApiList
+      const d1 = await getTaskMonitorData({ sessionLimit: 60 });
+      assert.equal(apiCalls, 1);
+      assert.equal(d1.running.some(r => r.id === 'conv-v1'), true);
+
+      activeConvs = [
+        { id: 'conv-v2', state: { runState: 'RUN_STATE_RUNNING', updateTime: nowIso }, metadata: { createTime: nowIso } }
+      ];
+      const dCached = await getTaskMonitorData({ sessionLimit: 60 });
+      assert.equal(apiCalls, 1, 'non-forced call within 3s should reuse cachedApiList');
+      assert.equal(dCached.running.some(r => r.id === 'conv-v1'), true);
+
+      const dForced = await getTaskMonitorData({ sessionLimit: 60, force: true });
+      assert.equal(apiCalls, 2, 'force: true must bypass cachedApiList');
+      assert.equal(dForced.running.some(r => r.id === 'conv-v2'), true);
+      assert.equal(dForced.running.some(r => r.id === 'conv-v1'), false);
+    });
+
+    // 3. force: true does not coalesce onto stale non-forced inflightApiFetch, and stale slow response does not clobber newer forced cache
+    let releaseSlow = null;
+    const slowHitPromise = new Promise((resolve) => {
+      holdNextGate = {
+        callNum: 3,
+        onHit: (respond) => {
+          releaseSlow = () => respond([
+            { id: 'conv-stale-slow', state: { runState: 'RUN_STATE_RUNNING', updateTime: nowIso }, metadata: { createTime: nowIso } }
+          ]);
+          resolve();
+        }
+      };
+    });
+    activeConvs = [
+      { id: 'conv-fresh-fast', state: { runState: 'RUN_STATE_RUNNING', updateTime: nowIso }, metadata: { createTime: nowIso } }
+    ];
+
+    await withEnv({
+      ANTIGRAVITY_APP_DATA_DIR: appDir,
+      AGY_CONTEXT_PLUGIN_DATA_DIR: pluginDir,
+      AGY_CONTEXT_TEST_MODE: '1',
+      ANTIGRAVITY_LS_ADDRESS: `127.0.0.1:${addr.port}`,
+      ANTIGRAVITY_CSRF_TOKEN: 'csrf-force-2'
+    }, async () => {
+      const slowNonForced = getTaskMonitorData({ sessionLimit: 60 });
+      await slowHitPromise;
+      const fastForced = await getTaskMonitorData({ sessionLimit: 60, force: true });
+      assert.equal(apiCalls, 4, 'force: true must start a fresh fetch instead of awaiting non-forced inflightApiFetch');
+      assert.equal(fastForced.running.some(r => r.id === 'conv-fresh-fast'), true);
+
+      releaseSlow();
+      await slowNonForced;
+
+      const afterBoth = await getTaskMonitorData({ sessionLimit: 60 });
+      assert.equal(apiCalls, 4);
+      assert.equal(afterBoth.running.some(r => r.id === 'conv-fresh-fast'), true, 'older inflight response must not overwrite newer forced cache');
+    });
+  } finally {
+    await new Promise(r => srv.close(r));
     fs.rmSync(root, { recursive: true, force: true });
   }
 });

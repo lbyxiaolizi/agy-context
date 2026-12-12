@@ -7,7 +7,14 @@ import http from 'node:http';
 import readline from 'node:readline';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { createRequire } from 'node:module';
 
+import {
+  writeLiveQuotaCache,
+  captureCurrentAccountSnapshot,
+  clearQuotaCache,
+  clearPendingSwitchState
+} from './account-manager.mjs';
 import { App, applyHostStyleVariables } from '../mcp-app/vendor/ext-apps-lite.mjs';
 import {
   trimCssSafely,
@@ -20,6 +27,71 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '..');
 const SERVER_MJS = path.join(ROOT, 'sidecars', 'context-panel', 'server.mjs');
 const MCP_MJS = path.join(ROOT, 'scripts', 'mcp-app-server.mjs');
+const require = createRequire(import.meta.url);
+const { DatabaseSync } = require('node:sqlite');
+
+function encodeVarint(val) {
+  let v = BigInt(val);
+  const out = [];
+  while (v >= 0x80n) {
+    out.push(Number((v & 0x7fn) | 0x80n));
+    v >>= 7n;
+  }
+  out.push(Number(v));
+  return Buffer.from(out);
+}
+
+function pbVarint(fieldNum, val) {
+  return Buffer.concat([encodeVarint((fieldNum << 3) | 0), encodeVarint(val)]);
+}
+
+function pbBytes(fieldNum, buf) {
+  return Buffer.concat([encodeVarint((fieldNum << 3) | 2), encodeVarint(buf.length), buf]);
+}
+
+function writeSampleConvDb(appDataDir, convId, {
+  model = 'Gemini 4 Neon (Medium)',
+  input = 12000,
+  output = 300,
+  cached = 4500,
+  ttftSec = 1,
+  streamSec = 2,
+  bodyTokens = 150,
+  ts = Math.floor(Date.now() / 1000) - 60
+} = {}) {
+  const convDir = path.join(appDataDir, 'conversations');
+  fs.mkdirSync(convDir, { recursive: true });
+  const dbPath = path.join(convDir, `${convId}.db`);
+  const usage = Buffer.concat([
+    pbVarint(1, 0),
+    pbVarint(2, input),
+    pbVarint(3, output),
+    pbVarint(5, cached),
+    pbVarint(10, bodyTokens)
+  ]);
+  const timing = pbBytes(4, pbVarint(1, ts));
+  const wrapped = Buffer.concat([
+    pbBytes(4, usage),
+    pbBytes(9, timing),
+    pbBytes(11, pbVarint(1, ttftSec)),
+    pbBytes(12, pbVarint(1, streamSec)),
+    pbBytes(19, Buffer.from(model, 'utf8'))
+  ]);
+  const genBlob = pbBytes(1, wrapped);
+  const stepMeta = pbBytes(1, pbVarint(1, ts));
+  const stepPayload = pbBytes(20, Buffer.concat([pbBytes(1, Buffer.from('Done', 'utf8')), pbVarint(12, 2)]));
+
+  const db = new DatabaseSync(dbPath);
+  try {
+    db.exec('CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, metadata BLOB, step_payload BLOB);');
+    db.exec('CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);');
+    db.prepare('INSERT INTO steps (idx, step_type, status, metadata, step_payload) VALUES (1, 15, 3, ?, ?)').run(stepMeta, stepPayload);
+    db.prepare('INSERT INTO gen_metadata (idx, data) VALUES (0, ?)').run(genBlob);
+  } finally {
+    db.close();
+  }
+  return dbPath;
+}
 
 function createIsolatedEnv() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-server-mcp-e2e-'));
@@ -825,4 +897,273 @@ test('build-mcp-app preserves CSS strings, JS regexes, escapes closing tags, and
   assert.ok(html.includes('<!DOCTYPE html>'));
   assert.ok(!html.includes('/* __INLINE_CSS__ */'));
   assert.ok(!html.includes('/* __INLINE_JS__ */'));
+});
+
+test('MCP diagnostic tools & app_mark_task_read align analyzer/account-manager fields and bulk item keys', async () => {
+  const iso = createIsolatedEnv();
+  const convId = 'conv-diag-001';
+  const logsDir = path.join(iso.appDataDir, 'brain', convId, '.system_generated', 'logs');
+  fs.mkdirSync(logsDir, { recursive: true });
+  fs.writeFileSync(path.join(logsDir, 'transcript.jsonl'), [
+    JSON.stringify({ step_index: 0, type: 'USER_INPUT', content: 'Inspect context', created_at: '2026-12-12T10:00:00Z' }),
+    JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', model: 'Gemini 4 Neon (Medium)', input_tokens: 90000, cache_read_tokens: 10000, output_tokens: 200, created_at: '2026-12-12T10:00:03Z' }),
+    JSON.stringify({ step_index: 2, type: 'SYSTEM_MESSAGE', content: 'Resuming from a compaction checkpoint.', created_at: '2026-12-12T10:00:05Z' }),
+    JSON.stringify({ step_index: 3, type: 'PLANNER_RESPONSE', model: 'Gemini 4 Neon (Medium)', input_tokens: 12000, cache_read_tokens: 4500, output_tokens: 300, created_at: '2026-12-12T10:00:08Z' })
+  ].join('\n') + '\n', 'utf8');
+
+  writeSampleConvDb(iso.appDataDir, convId, {
+    model: 'Gemini 4 Neon (Medium)',
+    input: 12000,
+    output: 300,
+    cached: 4500,
+    ttftSec: 1,
+    streamSec: 2,
+    bodyTokens: 150
+  });
+
+  // Seed vault + live disk quota cache in iso.pluginDataDir
+  const prevPluginDir = process.env.AGY_CONTEXT_PLUGIN_DATA_DIR;
+  const prevTestMode = process.env.AGY_CONTEXT_TEST_MODE;
+  process.env.AGY_CONTEXT_PLUGIN_DATA_DIR = iso.pluginDataDir;
+  process.env.AGY_CONTEXT_TEST_MODE = '1';
+  const futureIso = new Date(Date.now() + 3 * 3600 * 1000).toISOString();
+  const weeklyIso = new Date(Date.now() + 5 * 86400 * 1000).toISOString();
+  let aliceId = '';
+  try {
+    clearQuotaCache();
+    clearPendingSwitchState();
+    const mockCred = (tok) => ({
+      platform: process.platform,
+      supported: true,
+      read: () => ({ found: true, targetName: 'gemini:antigravity', userName: 'antigravity', schemaKey: 'account', persist: 2, blobBase64: Buffer.from(tok, 'utf8').toString('base64') }),
+      write: () => ({ written: true })
+    });
+    const capA = captureCurrentAccountSnapshot({
+      account: { email: 'alice@example.com', name: 'Alice', planName: 'Google AI Ultra', planTier: 'ULTRA' },
+      quotaGroups: [
+        { key: 'gemini', title: 'Gemini Models', fiveHour: { remainingPercent: 80, resetTime: futureIso, isExhausted: false }, weekly: { remainingPercent: 95, resetTime: weeklyIso, isExhausted: false } },
+        { key: 'claude_gpt', title: 'Claude and GPT models', fiveHour: { remainingPercent: 100, resetTime: futureIso, isExhausted: false }, weekly: { remainingPercent: 0, resetTime: weeklyIso, isExhausted: true } }
+      ],
+      summary: { minRemainingPercent: 0, exhaustedCount: 1 }
+    }, { credAdapter: mockCred('tok-alice'), preferDpapi: false });
+    aliceId = capA.account.id;
+    captureCurrentAccountSnapshot({
+      account: { email: 'bob@example.com', name: 'Bob', planName: 'Google AI Pro', planTier: 'PRO' },
+      quotaGroups: [
+        { key: 'gemini', title: 'Gemini Models', fiveHour: { remainingPercent: 55, resetTime: futureIso, isExhausted: false }, weekly: { remainingPercent: 60, resetTime: weeklyIso, isExhausted: false } }
+      ],
+      summary: { minRemainingPercent: 55, exhaustedCount: 0 }
+    }, { credAdapter: mockCred('tok-bob'), preferDpapi: false });
+
+    writeLiveQuotaCache({
+      available: true,
+      fetchedAt: new Date().toISOString(),
+      quotaSource: 'summary_rpc',
+      hasWeeklyData: true,
+      account: { email: 'alice@example.com', name: 'Alice', planName: 'Google AI Ultra', planTier: 'ULTRA' },
+      quotaGroups: [
+        { key: 'gemini', title: 'Gemini Models', fiveHour: { remainingPercent: 80, resetTime: futureIso, isExhausted: false }, weekly: { remainingPercent: 95, resetTime: weeklyIso, isExhausted: false } },
+        { key: 'claude_gpt', title: 'Claude and GPT models', fiveHour: { remainingPercent: 100, resetTime: futureIso, isExhausted: false }, weekly: { remainingPercent: 0, resetTime: weeklyIso, isExhausted: true } }
+      ],
+      summary: { minRemainingPercent: 0, exhaustedCount: 1 }
+    }, iso.pluginDataDir);
+  } finally {
+    clearQuotaCache();
+    clearPendingSwitchState();
+    if (prevPluginDir === undefined) delete process.env.AGY_CONTEXT_PLUGIN_DATA_DIR;
+    else process.env.AGY_CONTEXT_PLUGIN_DATA_DIR = prevPluginDir;
+    if (prevTestMode === undefined) delete process.env.AGY_CONTEXT_TEST_MODE;
+    else process.env.AGY_CONTEXT_TEST_MODE = prevTestMode;
+  }
+
+  const clientEnv = {
+    ...iso.env,
+    ANTIGRAVITY_LS_ADDRESS: '',
+    ANTIGRAVITY_CSRF_TOKEN: ''
+  };
+  const client = startMcpClient(clientEnv);
+  try {
+    await client.request('initialize', {
+      protocolVersion: '2026-01-26',
+      capabilities: {},
+      clientInfo: { name: 'diag-test', version: '1.0.0' }
+    });
+
+    // 0. app_mark_task_read schema allows both id and conversationId
+    const listRes = await client.request('tools/list', {});
+    const markReadTool = listRes.result.tools.find(t => t.name === 'app_mark_task_read');
+    const itemProps = markReadTool?.inputSchema?.properties?.items?.items?.properties || {};
+    assert.ok(itemProps.id, 'items schema must allow id');
+    assert.ok(itemProps.conversationId, 'items schema must allow conversationId');
+
+    // 1. get_context_summary aligns model and analyzeSessionPerformance fields
+    const ctxRes = await client.request('tools/call', {
+      name: 'get_context_summary',
+      arguments: { conversationId: convId }
+    });
+    assert.notEqual(ctxRes.result.isError, true);
+    const ctx = ctxRes.result.structuredContent;
+    assert.equal(ctx.model, 'Gemini 4 Neon (Medium)');
+    assert.ok(ctx.performance, 'performance must be populated from session db');
+    assert.equal(ctx.performance.avgLatencySec, 3);
+    assert.equal(ctx.performance.avgThroughputTps, 75);
+    assert.equal(ctx.performance.compactionCount, 1);
+
+    // 2. get_token_usage parses comma-formatted analyzer strings & maps costEstimate
+    const tokRes = await client.request('tools/call', {
+      name: 'get_token_usage',
+      arguments: { range: 'today' }
+    });
+    assert.notEqual(tokRes.result.isError, true);
+    const tok = tokRes.result.structuredContent;
+    assert.ok(tok.cost && typeof tok.cost.formatted === 'string' && tok.cost.raw > 0);
+    assert.match(String(tok.requests || ''), /1/);
+    const neon = tok.models.find(m => m.model === 'Gemini 4 Neon (Medium)');
+    assert.ok(neon, 'model breakdown must include Gemini 4 Neon (Medium)');
+    assert.equal(neon.totalTokens, 16800);
+    assert.equal(neon.inputTokens, 12000);
+    assert.equal(neon.outputTokens, 300);
+    assert.equal(neon.cachedTokens, 4500);
+    assert.equal(neon.requests, 1);
+    assert.equal(neon.isPriced, true);
+    assert.equal(typeof neon.cost, 'number');
+    assert.ok(neon.cost > 0);
+
+    // 3. get_account_quota maps disk-cache stale, quotaSource, planName, quotaGroups, and saved accounts
+    const quotaRes = await client.request('tools/call', {
+      name: 'get_account_quota',
+      arguments: {}
+    });
+    assert.notEqual(quotaRes.result.isError, true);
+    const qData = quotaRes.result.structuredContent;
+    assert.equal(qData.quota.available, true);
+    assert.equal(qData.quota.stale, true);
+    assert.equal(qData.quota.source, 'summary_rpc');
+    assert.equal(qData.quota.account.email, 'alice@example.com');
+    assert.equal(qData.quota.account.tier, 'Google AI Ultra');
+    assert.equal(qData.quota.groups.length, 2);
+    assert.equal(qData.quota.groups[0].id, 'gemini');
+    assert.equal(qData.quota.groups[0].label, 'Gemini Models');
+    assert.equal(qData.quota.groups[0].remainingPercent, 80);
+    assert.equal(qData.quota.groups[0].cappedByWeekly, false);
+    assert.equal(qData.quota.groups[1].id, 'claude_gpt');
+    assert.equal(qData.quota.groups[1].remainingPercent, 0);
+    assert.equal(qData.quota.groups[1].cappedByWeekly, true);
+    assert.equal(qData.accounts.activeAccountId, aliceId);
+    assert.equal(qData.accounts.count, 2);
+    const savedAlice = qData.accounts.list.find(a => a.email === 'alice@example.com');
+    const savedBob = qData.accounts.list.find(a => a.email === 'bob@example.com');
+    assert.equal(savedAlice?.tier, 'Google AI Ultra');
+    assert.equal(savedAlice?.minQuotaPercent, 0);
+    assert.equal(savedBob?.tier, 'Google AI Pro');
+    assert.equal(savedBob?.minQuotaPercent, 55);
+
+    // 4. app_mark_task_read bulk items supports both { conversationId } and { id }
+    const markRes = await client.request('tools/call', {
+      name: 'app_mark_task_read',
+      arguments: {
+        all: true,
+        items: [
+          { conversationId: 'conv-bulk-cid', updateTimeMs: 333000 },
+          { id: 'conv-bulk-id', updateTimeMs: 444000 }
+        ]
+      }
+    });
+    assert.notEqual(markRes.result.isError, true);
+    assert.equal(markRes.result.structuredContent.success, true);
+    assert.equal(markRes.result.structuredContent.count, 2);
+    const dismissed = JSON.parse(fs.readFileSync(path.join(iso.pluginDataDir, 'dismissed-unread.json'), 'utf8'));
+    assert.equal(dismissed['conv-bulk-cid'], 333000);
+    assert.equal(dismissed['conv-bulk-id'], 444000);
+  } finally {
+    await client.close();
+  }
+
+  // 5. Verify bridged get_account_quota & app_mark_task_read with mock Sidecar
+  const bridgedReadBodies = [];
+  const mockSidecar = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', c => chunks.push(c));
+    req.on('end', () => {
+      const bodyStr = Buffer.concat(chunks).toString('utf8');
+      if (req.url?.startsWith('/api/accounts-bundle')) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          quota: {
+            available: true,
+            fromDiskCache: false,
+            quotaSource: 'user_status_embedded',
+            account: { email: 'live@example.com', planName: 'Google AI Pro', planTier: 'PRO' },
+            quotaGroups: [
+              { key: 'gemini', title: 'Gemini Models', fiveHour: { remainingPercent: 72, resetTime: futureIso, isExhausted: false }, weekly: { remainingPercent: 88, resetTime: weeklyIso, isExhausted: false } }
+            ]
+          },
+          accounts: {
+            accounts: [
+              { id: 'acc-live', email: 'live@example.com', alias: 'Live', isCurrent: true, planName: 'Google AI Pro', effectiveQuota: { minRemainingPercent: 72 } }
+            ]
+          }
+        }));
+        return;
+      }
+      if (req.url === '/api/tasks/read' && req.method === 'POST') {
+        bridgedReadBodies.push(JSON.parse(bodyStr));
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ success: true, count: 2 }));
+        return;
+      }
+      res.writeHead(404, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Not found' }));
+    });
+  });
+
+  await new Promise(r => mockSidecar.listen(0, '127.0.0.1', r));
+  const mockAddr = mockSidecar.address();
+  fs.writeFileSync(
+    path.join(iso.pluginDataDir, 'sidecar-runtime.json'),
+    JSON.stringify({ pid: process.pid, host: '127.0.0.1', port: mockAddr.port, token: 'mock-tok' }),
+    'utf8'
+  );
+
+  const bridgedClient = startMcpClient(clientEnv);
+  try {
+    const liveQuota = await bridgedClient.request('tools/call', {
+      name: 'get_account_quota',
+      arguments: { force: true }
+    });
+    assert.notEqual(liveQuota.result.isError, true);
+    const lq = liveQuota.result.structuredContent;
+    assert.equal(lq.quota.stale, false);
+    assert.equal(lq.quota.source, 'user_status_embedded');
+    assert.equal(lq.quota.account.tier, 'Google AI Pro');
+    assert.equal(lq.quota.groups[0].id, 'gemini');
+    assert.equal(lq.quota.groups[0].remainingPercent, 72);
+    assert.equal(lq.accounts.activeAccountId, 'acc-live');
+    assert.equal(lq.accounts.list[0].tier, 'Google AI Pro');
+    assert.equal(lq.accounts.list[0].minQuotaPercent, 72);
+
+    const bridgedMark = await bridgedClient.request('tools/call', {
+      name: 'app_mark_task_read',
+      arguments: {
+        all: true,
+        items: [
+          { conversationId: 'sidecar-cid', updateTimeMs: 555000, extraFlag: true },
+          { id: 'sidecar-id', updateTimeMs: 666000 }
+        ]
+      }
+    });
+    assert.notEqual(bridgedMark.result.isError, true);
+    assert.equal(bridgedReadBodies.length, 1);
+    assert.deepEqual(bridgedReadBodies[0], {
+      all: true,
+      items: [
+        { conversationId: 'sidecar-cid', updateTimeMs: 555000, extraFlag: true },
+        { id: 'sidecar-id', updateTimeMs: 666000 }
+      ]
+    });
+  } finally {
+    await bridgedClient.close();
+    await new Promise(r => mockSidecar.close(r));
+    fs.rmSync(iso.root, { recursive: true, force: true });
+  }
 });
