@@ -37,6 +37,7 @@ const HOME = os.homedir();
 export const CONTEXT_MODES = ['stock', '512k', '900k', 'dynamic'];
 const CONTEXT_WINDOW_CONFIG_VALUES = { '512k': '512K', '900k': '900K', 'dynamic': '' };
 const hasOwn = (obj, key) => Object.prototype.hasOwnProperty.call(obj, key);
+const stripBom = (text) => (typeof text === 'string' && text.charCodeAt(0) === 0xfeff ? text.slice(1) : text);
 
 /**
  * Error carrying an HTTP status code; thrown for every user-facing failure.
@@ -108,11 +109,16 @@ function safeUnlink(p) {
 // ============================================================================
 // Target discovery (server-side only; clients reference targets by id)
 // ============================================================================
+const TARGET_CACHE_TTL_MS = 5000;
 let targetCache = null;
+let targetCacheAt = 0;
+let targetCacheEnvKey = '';
 
 /** Clears the memoized discovery cache (tests / env changes). */
 export function resetTargetDiscoveryCache() {
   targetCache = null;
+  targetCacheAt = 0;
+  targetCacheEnvKey = '';
 }
 
 function resolveSymlinkIfExists(p) {
@@ -158,7 +164,11 @@ function resolveWindowsStandaloneAgy(localAppData) {
  * @returns {Array<{id: string, label: string, path: string}>}
  */
 export function discoverTargets() {
-  if (targetCache) return targetCache;
+  const now = Date.now();
+  const envKey = `${process.env.AGY_CONTEXT_BINARY || ''}\0${process.env.LOCALAPPDATA || ''}`;
+  if (targetCache && envKey === targetCacheEnvKey && (now - targetCacheAt) < TARGET_CACHE_TTL_MS) {
+    return targetCache;
+  }
   const raw = [];
   const hubPath = resolveSymlinkIfExists(
     path.join(HOME, '.gemini', 'bin', process.platform === 'win32' ? 'agy.exe' : 'agy')
@@ -253,6 +263,8 @@ export function discoverTargets() {
     seen.add(k);
     return true;
   });
+  targetCacheAt = now;
+  targetCacheEnvKey = envKey;
   return targetCache;
 }
 
@@ -269,9 +281,31 @@ export function getTargetById(targetId) {
 // ============================================================================
 // Backup metadata ({backupDir}/metadata.json)
 // ============================================================================
+function normalizeTargetPath(p) {
+  const resolved = path.resolve(p);
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
 function targetKey(target) {
-  const pathHash = crypto.createHash('sha256').update(target.path).digest('hex').slice(0, 16);
+  const pathHash = crypto.createHash('sha256').update(normalizeTargetPath(target.path)).digest('hex').slice(0, 16);
   return `${target.id}--${pathHash}`;
+}
+
+function findTargetMetaEntry(meta, target) {
+  const key = targetKey(target);
+  if (meta.targets[key]) return { key, legacyKey: null, entry: meta.targets[key] };
+  if (process.platform === 'win32') {
+    const legacyHash = crypto.createHash('sha256').update(target.path).digest('hex').slice(0, 16);
+    const legacyKey = `${target.id}--${legacyHash}`;
+    if (meta.targets[legacyKey]) return { key, legacyKey, entry: meta.targets[legacyKey] };
+    const norm = normalizeTargetPath(target.path);
+    for (const [k, v] of Object.entries(meta.targets)) {
+      if (k.startsWith(`${target.id}--`) && v && typeof v.path === 'string' && normalizeTargetPath(v.path) === norm) {
+        return { key, legacyKey: k, entry: v };
+      }
+    }
+  }
+  return { key, legacyKey: null, entry: null };
 }
 
 function ensureBackupDir() {
@@ -288,7 +322,7 @@ function readMetadata() {
   if (!pathExists(metaPath)) return { version: 1, targets: {}, configs: {} };
   let parsed;
   try {
-    parsed = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
+    parsed = JSON.parse(stripBom(fs.readFileSync(metaPath, 'utf8')));
   } catch (err) {
     throw new CustomizationError(500, `Customization metadata is corrupt: ${metaPath} (${err.message})`);
   }
@@ -353,7 +387,7 @@ export function inspectTarget(targetId) {
   const { warning: coreWarning, ...rest } = base;
 
   const meta = readMetadata();
-  const entry = meta.targets[targetKey(target)];
+  const { entry } = findTargetMetaEntry(meta, target);
   let backupAvailable = false;
   let backupPath;
   let serviceWarning;
@@ -361,7 +395,7 @@ export function inspectTarget(targetId) {
   const canAutoRebaseline = !rest.context.supported || rest.context.mode === 'stock';
   if (entry) {
     const candidate = path.join(getBackupDir(), entry.backupFile);
-    const matchesTargetPath = entry.path === target.path;
+    const matchesTargetPath = normalizeTargetPath(entry.path) === normalizeTargetPath(target.path);
     const backupExists = pathExists(candidate);
     const backupIntact = backupExists && computeSha256(fs.readFileSync(candidate)) === entry.backupSha;
     const binaryChanged = Boolean(entry.lastAppliedSha && entry.lastAppliedSha !== rest.hash);
@@ -583,9 +617,10 @@ function cleanupStaleOldFiles(dir, base) {
 }
 
 /** Atomically moves a staged file over the target (with Windows running-binary rename-away fallback). */
-function commitStaged(staged, targetPath) {
+export function commitStaged(staged, targetPath, txn = null) {
   try {
     fs.renameSync(staged.stagedPath, targetPath);
+    if (txn) txn.binaryReplaced = true;
   } catch (err) {
     if (process.platform === 'win32' && ['EPERM', 'EACCES', 'EBUSY'].includes(err.code)) {
       const dir = path.dirname(targetPath);
@@ -594,17 +629,30 @@ function commitStaged(staged, targetPath) {
       const oldPath = path.join(dir, `.${base}.agy-old-${process.pid}-${crypto.randomBytes(4).toString('hex')}`);
       try {
         fs.renameSync(targetPath, oldPath);
-        try {
-          fs.renameSync(staged.stagedPath, targetPath);
-        } catch (innerErr) {
-          try { fs.renameSync(oldPath, targetPath); } catch {}
-          throw innerErr;
-        }
+      } catch (moveOldErr) {
+        safeUnlink(staged.stagedPath);
+        throw translateStageError(moveOldErr, targetPath);
+      }
+      try {
+        fs.renameSync(staged.stagedPath, targetPath);
+        if (txn) txn.binaryReplaced = true;
         safeUnlink(oldPath);
         return;
-      } catch (winErr) {
+      } catch (innerErr) {
+        try {
+          fs.renameSync(oldPath, targetPath);
+        } catch (restoreErr) {
+          if (txn) {
+            txn.binaryReplaced = true;
+            txn.oldPath = oldPath;
+          }
+          throw new CustomizationError(
+            500,
+            `CRITICAL: Failed to replace ${targetPath} (${innerErr.message}) AND failed to restore original binary from ${oldPath} (${restoreErr.message}). Original binary remains at ${oldPath}; staged binary kept at ${staged.stagedPath}.`
+          );
+        }
         safeUnlink(staged.stagedPath);
-        throw translateStageError(winErr, targetPath);
+        throw translateStageError(innerErr, targetPath);
       }
     }
     safeUnlink(staged.stagedPath);
@@ -638,7 +686,7 @@ function prepareContextWindowConfigs(opts, meta) {
         throw new CustomizationError(400, `Cannot read config file ${cand.file}: ${err.message}`);
       }
       try {
-        obj = JSON.parse(raw);
+        obj = JSON.parse(stripBom(raw));
       } catch (err) {
         throw new CustomizationError(
           400,
@@ -701,15 +749,94 @@ function rollbackTransaction(targetPath, previousBuffer, mode, txn) {
     }
   }
   if (txn.binaryReplaced) {
-    try {
-      // previousBuffer holds the exact previous on-disk bytes (signature embedded) → no re-sign.
-      const staged = stageBinary(targetPath, previousBuffer, mode, false);
-      commitStaged(staged, targetPath);
-    } catch (err) {
-      problems.push(`binary rollback failed: ${err.message}`);
+    let recoveredFromOld = false;
+    if (txn.oldPath && pathExists(txn.oldPath) && !pathExists(targetPath)) {
+      try {
+        fs.renameSync(txn.oldPath, targetPath);
+        recoveredFromOld = true;
+      } catch (err) {
+        problems.push(`failed to move ${txn.oldPath} back to ${targetPath}: ${err.message}`);
+      }
+    }
+    if (!recoveredFromOld) {
+      try {
+        // previousBuffer holds the exact previous on-disk bytes (signature embedded) → no re-sign.
+        const staged = stageBinary(targetPath, previousBuffer, mode, false);
+        commitStaged(staged, targetPath);
+        if (txn.oldPath) safeUnlink(txn.oldPath);
+      } catch (err) {
+        problems.push(`binary rollback failed: ${err.message}`);
+      }
     }
   }
   return problems;
+}
+
+/**
+ * Synchronizes contextWindow in config.json + cliSettings + meta.configs without
+ * touching binaries (used by savePreset to preserve originalContextWindow baseline).
+ */
+export function syncContextWindowConfigs(contextMode) {
+  if (!CONTEXT_MODES.includes(contextMode)) {
+    throw new CustomizationError(400, `Invalid contextMode: ${contextMode}`);
+  }
+  const meta = readMetadata();
+  const plan = prepareContextWindowConfigs({ contextMode }, meta);
+  if (plan.entries.length === 0) {
+    return { synced: false, files: [] };
+  }
+  const txn = { configSnapshots: [] };
+  try {
+    applyContextWindowConfigs(plan, meta, txn);
+    writeMetadata(meta);
+    return { synced: true, files: plan.entries.map((e) => e.file) };
+  } catch (err) {
+    for (let i = txn.configSnapshots.length - 1; i >= 0; i--) {
+      const snap = txn.configSnapshots[i];
+      try {
+        if (snap.raw === null) safeUnlink(snap.file);
+        else fs.writeFileSync(snap.file, snap.raw, 'utf8');
+      } catch {}
+    }
+    throw err;
+  }
+}
+
+/**
+ * Checks whether config.json / cliSettings / meta.configs already reflect contextMode.
+ */
+export function isContextWindowConfigSynced(contextMode) {
+  if (!CONTEXT_MODES.includes(contextMode)) return false;
+  let meta;
+  try {
+    meta = readMetadata();
+  } catch {
+    return false;
+  }
+  const { main, cliSettings } = getConfigPaths();
+  const candidates = [
+    { file: main, allowCreate: true },
+    ...(cliSettings ? [{ file: cliSettings, allowCreate: false }] : [])
+  ];
+  if (contextMode === 'stock') {
+    return candidates.every((cand) => !meta.configs[cand.file]);
+  }
+  const expected = CONTEXT_WINDOW_CONFIG_VALUES[contextMode];
+  for (const cand of candidates) {
+    const exists = pathExists(cand.file);
+    if (!exists) {
+      if (cand.allowCreate && pathExists(path.dirname(cand.file))) return false;
+      continue;
+    }
+    if (!meta.configs[cand.file]) return false;
+    try {
+      const obj = JSON.parse(stripBom(fs.readFileSync(cand.file, 'utf8')));
+      if (!obj || typeof obj !== 'object' || obj.contextWindow !== expected) return false;
+    } catch {
+      return false;
+    }
+  }
+  return true;
 }
 
 function buildApplyMessage(opts) {
@@ -741,7 +868,7 @@ async function applyLocked(request) {
   if (!pathExists(target.path)) throw new CustomizationError(404, `Target binary not found: ${target.path}`);
 
   const meta = readMetadata();
-  const key = targetKey(target);
+  const { key, legacyKey, entry: foundEntry } = findTargetMetaEntry(meta, target);
   const currentBuffer = fs.readFileSync(target.path);
   const currentSha = computeSha256(currentBuffer);
 
@@ -755,7 +882,7 @@ async function applyLocked(request) {
 
   // External version change (e.g. Antigravity update): allow explicit re-baseline if stock,
   // otherwise refuse instead of patching/restoring a stale backup.
-  let entry = meta.targets[key];
+  let entry = foundEntry;
   if (opts.rebaseline) {
     let currentInfo;
     try {
@@ -768,7 +895,7 @@ async function applyLocked(request) {
     }
     if (entry) {
       safeUnlink(path.join(getBackupDir(), entry.backupFile));
-      delete meta.targets[key];
+      delete meta.targets[legacyKey || key];
       writeMetadata(meta);
     }
     return {
@@ -782,7 +909,7 @@ async function applyLocked(request) {
   if (entry) {
     const candPath = path.join(getBackupDir(), entry.backupFile);
     if (
-      entry.path !== target.path ||
+      normalizeTargetPath(entry.path) !== normalizeTargetPath(target.path) ||
       (entry.lastAppliedSha && entry.lastAppliedSha !== currentSha) ||
       !pathExists(candPath) ||
       computeSha256(fs.readFileSync(candPath)) !== entry.backupSha
@@ -845,12 +972,16 @@ async function applyLocked(request) {
       );
     }
     safeUnlink(path.join(backupDir, entry.backupFile));
-    delete meta.targets[key];
+    delete meta.targets[legacyKey || key];
     entry = null;
   }
 
   let backupBuffer;
   if (entry) {
+    if (legacyKey && legacyKey !== key) {
+      meta.targets[key] = entry;
+      delete meta.targets[legacyKey];
+    }
     const backupPath = path.join(backupDir, entry.backupFile);
     if (!pathExists(backupPath)) throw new CustomizationError(500, `Backup file missing: ${backupPath}`);
     backupBuffer = fs.readFileSync(backupPath);
@@ -937,8 +1068,7 @@ async function applyLocked(request) {
       }
     }
 
-    commitStaged(staged, target.path);
-    txn.binaryReplaced = true;
+    commitStaged(staged, target.path, txn);
 
     if (configPlan) applyContextWindowConfigs(configPlan, meta, txn);
 

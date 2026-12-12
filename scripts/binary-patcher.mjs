@@ -117,8 +117,37 @@ function layout(buf) {
     bounds(buf, table, stride * count);
     for (let i = 0; i < count; i++) {
       const s = table + i * stride;
-      if (buf.readUInt32LE(s) === 1) add(u64(buf, s + 8), u64(buf, s + 32), u64(buf, s + 16), !!(buf.readUInt32LE(s + 4) & 1));
+      const filesz = u64(buf, s + 32);
+      if (buf.readUInt32LE(s) === 1 && filesz > 0) {
+        add(u64(buf, s + 8), filesz, u64(buf, s + 16), !!(buf.readUInt32LE(s + 4) & 1));
+      }
     }
+    const shoff = u64(buf, 40), shStride = buf.readUInt16LE(58), shCount = buf.readUInt16LE(60), shStrIdx = buf.readUInt16LE(62);
+    if (shoff > 0 && shCount > 0) {
+      if (shStride < 64) throw new Error('无效 ELF section header');
+      bounds(buf, shoff, shStride * shCount);
+      if (shStrIdx < shCount) {
+        const strHdr = shoff + shStrIdx * shStride;
+        const strOff = u64(buf, strHdr + 24), strSize = u64(buf, strHdr + 32);
+        if (strSize > 0) {
+          bounds(buf, strOff, strSize);
+          for (let i = 0; i < shCount; i++) {
+            const sh = shoff + i * shStride;
+            const nameOff = buf.readUInt32LE(sh);
+            if (nameOff >= strSize) continue;
+            const nul = buf.indexOf(0, strOff + nameOff);
+            const nameEnd = (nul >= 0 && nul < strOff + strSize) ? nul : strOff + strSize;
+            const name = buf.toString('utf8', strOff + nameOff, nameEnd);
+            const shAddr = u64(buf, sh + 16), shFileOff = u64(buf, sh + 24), shSize = u64(buf, sh + 32);
+            if (shSize === 0) continue;
+            if (name === '.text') text = shAddr;
+            if (name === '.gopclntab' || name === '.data.rel.ro.gopclntab') pclntab = shFileOff;
+          }
+        }
+      }
+    }
+  } else if (buf.readUInt32BE(0) === 0xcafebabe || buf.readUInt32LE(0) === 0xcafebabe) {
+    throw new Error('暂不支持 Universal/Fat Mach-O 多架构可执行文件（请使用单架构薄 Mach-O 64）');
   } else {
     throw new Error('不支持此可执行文件格式（需要 PE64、薄 Mach-O 64 或 ELF64 little-endian）');
   }
@@ -137,13 +166,45 @@ function layout(buf) {
 
 function templateSlots(buf, image) {
   const anchor = Buffer.from(PREFIX + 'identity.tmpl');
-  const nameOffset = unique(buf, anchor);
-  if (nameOffset < 0) throw new Error('未找到内嵌 identity.tmpl 模板');
-  const entry = Buffer.alloc(16);
-  entry.writeBigUInt64LE(BigInt(image.toAddress(nameOffset)));
-  entry.writeBigUInt64LE(BigInt(anchor.length), 8);
-  const center = unique(buf, entry);
-  if (center < 0) throw new Error('未找到 Go embed.FS 模板表');
+  const nameOffsets = [];
+  for (let off = buf.indexOf(anchor); off >= 0; off = buf.indexOf(anchor, off + 1)) {
+    nameOffsets.push(off);
+  }
+  if (nameOffsets.length === 0) throw new Error('未找到内嵌 identity.tmpl 模板');
+
+  const candidateCenters = [];
+  const seenCenters = new Set();
+  for (const nameOffset of nameOffsets) {
+    let addr;
+    try { addr = image.toAddress(nameOffset); } catch { continue; }
+    const entry = Buffer.alloc(16);
+    entry.writeBigUInt64LE(BigInt(addr), 0);
+    entry.writeBigUInt64LE(BigInt(anchor.length), 8);
+    for (let pos = buf.indexOf(entry); pos >= 0; pos = buf.indexOf(entry, pos + 1)) {
+      if (!seenCenters.has(pos)) {
+        seenCenters.add(pos);
+        candidateCenters.push(pos);
+      }
+    }
+  }
+  if (candidateCenters.length === 0) throw new Error('未找到 Go embed.FS 模板表');
+
+  let center = candidateCenters[0];
+  if (candidateCenters.length > 1) {
+    const validCenters = candidateCenters.filter(pos => {
+      try {
+        const cap = u64(buf, pos + 24);
+        if (!cap || cap > 1024 * 1024) return false;
+        image.toOffset(u64(buf, pos + 16), cap);
+        return true;
+      } catch {
+        return false;
+      }
+    });
+    if (validCenters.length > 1) throw new Error('发现重复 Go embed.FS 模板表，拒绝修改');
+    if (validCenters.length === 1) center = validCenters[0];
+  }
+
   const slots = [];
   for (let k = -64; k <= 64; k++) {
     const pos = center + k * 48;
@@ -162,7 +223,11 @@ function templateSlots(buf, image) {
     name = name.slice(PREFIX.length);
     if (slots.some(s => s.name === name)) throw new Error('模板名称重复，拒绝修改');
     const raw = buf.toString('utf8', offset, offset + capacity);
-    const content = raw.replace(/\{\{\/\* *\*\/\}\}$/, '').replace(/\{\{- \/\* *\*\/ -\}\}$/, '');
+    const content = raw
+      .replace(/\0+$/, '')
+      .replace(/\{\{\/\* *\*\/\}\}$/, '')
+      .replace(/\{\{- \/\* *\*\/ -\}\}$/, '')
+      .replace(/\{\{"" *\}\}$/, '');
     slots.push({ name, offset, capacity, content, editable: name !== 'identity.tmpl' });
   }
   if (!slots.some(s => s.name === 'identity.tmpl')) throw new Error('模板表缺少身份模板');
@@ -282,7 +347,7 @@ function matchGate3aArm64(buf, fn) {
       offset: off,
       length: wordCount * 4,
       mode,
-      stockLim: STOCK_LIMITS.has(currLim) ? currLim : 256000,
+      stockLim: STOCK_LIMITS.has(currLim) ? currLim : null,
       cselOp,
       encode(targetMode, saved) {
         const lim = targetMode === 'dynamic' ? (saved.stockLim || 256000) : MODE_LIMITS[targetMode];
@@ -305,60 +370,130 @@ function matchGate3aArm64(buf, fn) {
 function matchGate3aX64(buf, fn) {
   const hits = [];
   for (let off = fn.start; off <= fn.end - 14; off++) {
-    if (buf[off] !== 0x81 || buf[off + 1] < 0xf8) continue;
-    const regSrc = buf[off + 1] - 0xf8;
-    const cmpLim = buf.readUInt32LE(off + 2);
+    let cmpRex = 0;
+    let cmpOff = off;
+    if (buf[off] === 0x41 || buf[off] === 0x48 || buf[off] === 0x49) {
+      cmpRex = buf[off];
+      cmpOff = off + 1;
+    }
+    if (cmpOff + 6 > fn.end) continue;
+    if (buf[cmpOff] !== 0x81 || buf[cmpOff + 1] < 0xf8) continue;
+    const regSrc = ((cmpRex & 1) << 3) | (buf[cmpOff + 1] - 0xf8);
+    const cmpLim = buf.readUInt32LE(cmpOff + 2);
     if (cmpLim < 100000) continue;
+
+    const p = cmpOff + 6;
     let regDst = null;
     let mode = null;
-    if (
-      buf[off + 6] >= 0xb8 && buf[off + 6] <= 0xbf &&
-      buf.readUInt32LE(off + 7) === cmpLim &&
-      buf[off + 11] === 0x0f && buf[off + 12] === 0x42
-    ) {
-      const candDst = buf[off + 6] - 0xb8;
-      if (buf[off + 13] === (0xc0 | (candDst << 3) | regSrc)) {
-        regDst = candDst;
-        mode = STOCK_LIMITS.has(cmpLim) ? 'stock' : cmpLim === 512000 ? '512k' : cmpLim === 900000 ? '900k' : null;
+    let totalLen = 0;
+    let rexW = (cmpRex & 8) ? 8 : 0;
+
+    if (p < fn.end) {
+      const movRex = buf[p] === 0x41 ? 0x41 : 0;
+      const movOff = p + (movRex ? 1 : 0);
+      if (movOff + 5 <= fn.end && buf[movOff] >= 0xb8 && buf[movOff] <= 0xbf && buf.readUInt32LE(movOff + 1) === cmpLim) {
+        const candDst = ((movRex & 1) << 3) | (buf[movOff] - 0xb8);
+        if (candDst !== regSrc && ((candDst >= 8) === Boolean(movRex))) {
+          const q = movOff + 5;
+          if (q < fn.end) {
+            const hasCmovRex = (buf[q] & 0xf2) === 0x40 && buf[q] !== 0x40;
+            const cmovRex = hasCmovRex ? buf[q] : 0;
+            const cmovOff = q + (cmovRex ? 1 : 0);
+            if (
+              cmovOff + 3 <= fn.end &&
+              buf[cmovOff] === 0x0f &&
+              buf[cmovOff + 1] === 0x42 &&
+              buf[cmovOff + 2] >= 0xc0 &&
+              (!(cmpRex & 8) || (cmovRex & 8))
+            ) {
+              const modrm = buf[cmovOff + 2];
+              const cmovDst = (((cmovRex >> 2) & 1) << 3) | ((modrm >> 3) & 7);
+              const cmovSrc = ((cmovRex & 1) << 3) | (modrm & 7);
+              if (cmovDst === candDst && cmovSrc === regSrc) {
+                regDst = candDst;
+                rexW = rexW || ((cmovRex & 8) ? 8 : 0);
+                totalLen = (cmovOff + 3) - off;
+                mode = STOCK_LIMITS.has(cmpLim) ? 'stock' : cmpLim === 512000 ? '512k' : cmpLim === 900000 ? '900k' : null;
+              }
+            }
+          }
+        }
       }
-    } else if (
-      STOCK_LIMITS.has(cmpLim) &&
-      buf[off + 6] === 0x89 && buf[off + 7] >= 0xc0 &&
-      ((buf[off + 7] - 0xc0) >> 3) === regSrc &&
-      buf.subarray(off + 8, off + 14).every(b => b === 0x90)
-    ) {
-      regDst = (buf[off + 7] - 0xc0) & 7;
-      mode = 'dynamic';
     }
+
+    if (regDst === null && STOCK_LIMITS.has(cmpLim) && p < fn.end) {
+      const hasDynRex = (buf[p] & 0xf2) === 0x40 && buf[p] !== 0x40;
+      const dynRex = hasDynRex ? buf[p] : 0;
+      const dynOff = p + (dynRex ? 1 : 0);
+      if (
+        dynOff + 2 <= fn.end &&
+        buf[dynOff] === 0x89 &&
+        buf[dynOff + 1] >= 0xc0 &&
+        (!(cmpRex & 8) || (dynRex & 8))
+      ) {
+        const modrm = buf[dynOff + 1];
+        const dynSrc = (((dynRex >> 2) & 1) << 3) | ((modrm >> 3) & 7);
+        const dynDst = ((dynRex & 1) << 3) | (modrm & 7);
+        if (dynSrc === regSrc && dynDst !== regSrc) {
+          const effW = rexW || ((dynRex & 8) ? 8 : 0);
+          const cmpLen = (cmpRex ? 1 : 0) + 6;
+          const movLimLen = (dynDst >= 8 ? 1 : 0) + 5;
+          const cmovLen = ((regSrc >= 8 || dynDst >= 8 || effW) ? 1 : 0) + 3;
+          const expectedTotal = cmpLen + movLimLen + cmovLen;
+          const nopStart = dynOff + 2;
+          const nopEnd = off + expectedTotal;
+          if (nopEnd <= fn.end && nopEnd > nopStart && buf.subarray(nopStart, nopEnd).every(b => b === 0x90)) {
+            regDst = dynDst;
+            rexW = effW;
+            totalLen = expectedTotal;
+            mode = 'dynamic';
+          }
+        }
+      }
+    }
+
     if (regDst === null) continue;
+    const capturedCmpRex = cmpRex;
+    const capturedRexW = rexW;
+    const capturedLen = totalLen;
     hits.push({
       id: 'gate3a',
       offset: off,
-      length: 14,
+      length: capturedLen,
       mode,
-      stockLim: STOCK_LIMITS.has(cmpLim) ? cmpLim : 256000,
+      stockLim: STOCK_LIMITS.has(cmpLim) ? cmpLim : null,
       encode(targetMode, saved) {
-        const out = Buffer.alloc(14);
-        out[0] = 0x81;
-        out[1] = 0xf8 + regSrc;
+        const out = Buffer.alloc(capturedLen);
+        let cursor = 0;
+        if (capturedCmpRex) out[cursor++] = capturedCmpRex;
+        out[cursor++] = 0x81;
+        out[cursor++] = 0xf8 + (regSrc & 7);
         if (targetMode === 'dynamic') {
-          out.writeUInt32LE(saved.stockLim || 256000, 2);
-          out[6] = 0x89;
-          out[7] = 0xc0 + regSrc * 8 + regDst;
-          out.fill(0x90, 8, 14);
+          out.writeUInt32LE((saved && saved.stockLim) || 256000, cursor);
+          cursor += 4;
+          const dynRexByte = capturedRexW | (regSrc >= 8 ? 4 : 0) | (regDst >= 8 ? 1 : 0);
+          if (dynRexByte) out[cursor++] = 0x40 | dynRexByte;
+          out[cursor++] = 0x89;
+          out[cursor++] = 0xc0 | ((regSrc & 7) << 3) | (regDst & 7);
+          out.fill(0x90, cursor, capturedLen);
         } else {
           const lim = MODE_LIMITS[targetMode];
-          out.writeUInt32LE(lim, 2);
-          out[6] = 0xb8 + regDst;
-          out.writeUInt32LE(lim, 7);
-          out[11] = 0x0f;
-          out[12] = 0x42;
-          out[13] = 0xc0 + regDst * 8 + regSrc;
+          out.writeUInt32LE(lim, cursor);
+          cursor += 4;
+          if (regDst >= 8) out[cursor++] = 0x41;
+          out[cursor++] = 0xb8 + (regDst & 7);
+          out.writeUInt32LE(lim, cursor);
+          cursor += 4;
+          const cmovRexByte = capturedRexW | (regDst >= 8 ? 4 : 0) | (regSrc >= 8 ? 1 : 0);
+          if (cmovRexByte) out[cursor++] = 0x40 | cmovRexByte;
+          out[cursor++] = 0x0f;
+          out[cursor++] = 0x42;
+          out[cursor++] = 0xc0 | ((regDst & 7) << 3) | (regSrc & 7);
         }
         return out;
       }
     });
-    off += 13;
+    off += capturedLen - 1;
   }
   if (hits.length === 0) return null;
   if (hits.length > 1) throw new Error('上下文补丁状态有歧义');
@@ -578,6 +713,135 @@ function tryArm64RichGate2(buf, cwFn, choiceFn, ovFn) {
   ];
 }
 
+function tryX64RichGate2(buf, cwFn, choiceFn, ovFn) {
+  const cwSize = cwFn.end - cwFn.start;
+  if (!ovFn || cwSize < 0x40) return null;
+
+  let reloadRax = null;
+  const prologueEnd = Math.min(0x40, cwSize - 8);
+  for (let rel = 0; rel <= prologueEnd; rel++) {
+    if (
+      rel + 5 <= cwSize &&
+      buf[cwFn.start + rel] === 0x48 &&
+      buf[cwFn.start + rel + 1] === 0x89 &&
+      buf[cwFn.start + rel + 2] === 0x44 &&
+      buf[cwFn.start + rel + 3] === 0x24
+    ) {
+      reloadRax = Buffer.from([0x48, 0x8b, 0x44, 0x24, buf[cwFn.start + rel + 4]]);
+      break;
+    }
+    if (
+      rel + 8 <= cwSize &&
+      buf[cwFn.start + rel] === 0x48 &&
+      buf[cwFn.start + rel + 1] === 0x89 &&
+      buf[cwFn.start + rel + 2] === 0x84 &&
+      buf[cwFn.start + rel + 3] === 0x24
+    ) {
+      reloadRax = Buffer.from([
+        0x48, 0x8b, 0x84, 0x24,
+        buf[cwFn.start + rel + 4], buf[cwFn.start + rel + 5],
+        buf[cwFn.start + rel + 6], buf[cwFn.start + rel + 7]
+      ]);
+      break;
+    }
+  }
+  if (!reloadRax) return null;
+
+  const callHits = [];
+  for (let rel = 0; rel <= cwSize - 10; rel++) {
+    if (buf[cwFn.start + rel] !== 0xe8) continue;
+    const disp = buf.readInt32LE(cwFn.start + rel + 1);
+    if (cwFn.va + rel + 5 + disp === ovFn.va) callHits.push(rel);
+  }
+  if (callHits.length !== 1) return null;
+  const callOvRel = callHits[0];
+
+  const afterCall = cwFn.start + callOvRel + 5;
+  let testLen = 0;
+  if (
+    afterCall + 2 <= cwFn.end &&
+    buf[afterCall] === 0x84 &&
+    (buf[afterCall + 1] === 0xdb || buf[afterCall + 1] === 0xc0)
+  ) {
+    testLen = 2;
+  } else if (
+    afterCall + 3 <= cwFn.end &&
+    buf[afterCall] === 0x48 &&
+    buf[afterCall + 1] === 0x85 &&
+    (buf[afterCall + 2] === 0xdb || buf[afterCall + 2] === 0xc0)
+  ) {
+    testLen = 3;
+  }
+  if (!testLen) return null;
+
+  const jRel = callOvRel + 5 + testLen;
+  const jAbs = cwFn.start + jRel;
+  let jLen = 0;
+  let epiRel = -1;
+  if (jAbs + 2 <= cwFn.end && buf[jAbs] === 0x75) {
+    jLen = 2;
+    epiRel = jRel + 2 + buf.readInt8(jAbs + 1);
+  } else if (jAbs + 6 <= cwFn.end && buf[jAbs] === 0x0f && buf[jAbs + 1] === 0x85) {
+    jLen = 6;
+    epiRel = jRel + 6 + buf.readInt32LE(jAbs + 2);
+  }
+  const tailStartRel = jRel + jLen;
+  if (!jLen || epiRel <= tailStartRel || epiRel >= cwSize) return null;
+
+  let epiCursor = cwFn.start + epiRel;
+  if (
+    epiCursor + 5 <= cwFn.end &&
+    buf[epiCursor] === 0x48 && buf[epiCursor + 1] === 0x8b &&
+    buf[epiCursor + 2] === 0x6c && buf[epiCursor + 3] === 0x24
+  ) {
+    epiCursor += 5;
+  } else if (
+    epiCursor + 8 <= cwFn.end &&
+    buf[epiCursor] === 0x48 && buf[epiCursor + 1] === 0x8b &&
+    buf[epiCursor + 2] === 0xac && buf[epiCursor + 3] === 0x24
+  ) {
+    epiCursor += 8;
+  }
+  if (
+    epiCursor + 5 <= cwFn.end &&
+    buf[epiCursor] === 0x48 && buf[epiCursor + 1] === 0x83 && buf[epiCursor + 2] === 0xc4 &&
+    buf[epiCursor + 4] === 0xc3
+  ) {
+    epiCursor += 4;
+  } else if (
+    epiCursor + 8 <= cwFn.end &&
+    buf[epiCursor] === 0x48 && buf[epiCursor + 1] === 0x81 && buf[epiCursor + 2] === 0xc4 &&
+    buf[epiCursor + 7] === 0xc3
+  ) {
+    epiCursor += 7;
+  } else {
+    return null;
+  }
+  const epiRestore = buf.subarray(cwFn.start + epiRel, epiCursor);
+
+  const tailRel = tailStartRel;
+  const jmpRelOff = tailRel + reloadRax.length + epiRestore.length;
+  if (jmpRelOff + 5 > epiRel) return null;
+
+  const jmpDisp = choiceFn.va - (cwFn.va + jmpRelOff + 5);
+  if (jmpDisp < -0x80000000 || jmpDisp > 0x7fffffff) return null;
+  const jmpBytes = Buffer.alloc(5);
+  jmpBytes[0] = 0xe9;
+  jmpBytes.writeInt32LE(jmpDisp, 1);
+
+  const tailBlob = Buffer.concat([reloadRax, epiRestore, jmpBytes]);
+  const tailOff = cwFn.start + tailRel;
+  const tailState = buf.subarray(tailOff, tailOff + tailBlob.length).equals(tailBlob) ? 'unlocked' : 'stock';
+  return [{
+    id: 'gate2-tail',
+    offset: tailOff,
+    length: tailBlob.length,
+    state: tailState,
+    mode: tailState,
+    encode: () => tailBlob
+  }];
+}
+
 function matchGate2(buf, image, funcs) {
   const cwFn = funcs.get(STORE_CW);
   const choiceFn = funcs.get(STORE_CHOICE);
@@ -604,11 +868,14 @@ function matchGate2(buf, image, funcs) {
     const entryJmp = Buffer.alloc(5);
     entryJmp[0] = 0xe9;
     entryJmp.writeInt32LE(rel32, 1);
-    const state = buf.subarray(cwFn.start, cwFn.start + 5).equals(entryJmp)
-      ? 'unlocked'
-      : buf[cwFn.start] !== 0 && buf[cwFn.start] !== 0xcc ? 'stock' : null;
+    if (buf.subarray(cwFn.start, cwFn.start + 5).equals(entryJmp)) {
+      return [{ id: 'gate2', offset: cwFn.start, length: 5, state: 'unlocked', mode: 'unlocked', encode: () => entryJmp }];
+    }
+    const rich = tryX64RichGate2(buf, cwFn, choiceFn, funcs.get(AUTO_COMPACT_OVERRIDE));
+    if (rich) return rich;
+    const state = buf[cwFn.start] !== 0 && buf[cwFn.start] !== 0xcc ? 'stock' : null;
     if (!state) return [];
-    return [{ id: 'gate2', offset: cwFn.start, length: 5, state, mode: state, encode: () => entryJmp }];
+    return [{ id: 'gate2', offset: cwFn.start, length: 5, state, mode: 'stock', encode: () => entryJmp }];
   }
   return [];
 }
@@ -664,7 +931,11 @@ function contextGates(buf, image, funcs) {
   const g3b = matchGate3b(buf, image, funcs);
   if (g3a) gates.push(g3a);
   if (g3b) gates.push(g3b);
-  const legacyIdePe = !funcs.has(EXP_CHECKPOINT) && image.format === 'PE' && Boolean(g3a && g3a.stockLim === 128000);
+  const legacyIdePe =
+    !funcs.has(EXP_CHECKPOINT) &&
+    !funcs.has(SELECT_EXP_KEY) &&
+    image.format === 'PE' &&
+    Boolean(g3a && (g3a.stockLim === 128000 || g3a.mode === '512k' || g3a.mode === '900k'));
   const supported = Boolean(g3a && (g3b || legacyIdePe));
   if (!supported) {
     return {
@@ -780,12 +1051,18 @@ export function patchBinary(buf, options, original = buf) {
       if (content.includes('{{') || content.includes('}}')) throw new Error('自定义提示词仅接受纯文本，请移除 Go 模板指令 {{…}}；恢复原版请使用恢复按钮');
       const encoded = Buffer.from(content);
       if (encoded.length > slot.capacity) throw new Error(`${name}: ${encoded.length} 字节超出槽位容量 ${slot.capacity}`);
+      const remaining = slot.capacity - encoded.length;
+      if (remaining >= 1 && remaining <= 5) {
+        throw new Error(`${name}: 剩余 ${remaining} 字节（1~5 字节）不足以写入 Go 空占位符，请删减 ${6 - remaining} 字节或补齐至 ${slot.capacity} 字节`);
+      }
       const bytes = Buffer.alloc(slot.capacity, ' ');
       encoded.copy(bytes);
-      const remaining = slot.capacity - encoded.length;
       if (remaining >= 8) {
         bytes.write('{{/*', encoded.length);
         bytes.write('*/}}', slot.capacity - 4);
+      } else if (remaining === 6 || remaining === 7) {
+        bytes.write('{{""', encoded.length);
+        bytes.write('}}', slot.capacity - 2);
       }
       operations.push({ offset: slot.offset, bytes });
     }

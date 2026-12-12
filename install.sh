@@ -18,14 +18,15 @@ echo ""
 echo "[1/4] Running Environment Pre-flight Check..."
 
 # 1.1 Check Antigravity host directories & storage
-CONV_DIR="${USER_DIR}/.gemini/antigravity/conversations"
+APP_DATA_BASE="${ANTIGRAVITY_APP_DATA_DIR:-${USER_DIR}/.gemini/antigravity}"
+CONV_DIR="${APP_DATA_BASE}/conversations"
 if [ -d "${CONV_DIR}" ]; then
   DB_COUNT=$(find "${CONV_DIR}" -name "*.db" 2>/dev/null | wc -l | tr -d ' ')
   echo "      [OK] Antigravity Conversation Storage: ${DB_COUNT} database(s) found"
-elif [ -d "${USER_DIR}/.gemini/antigravity" ]; then
+elif [ -d "${APP_DATA_BASE}" ]; then
   echo "      [INFO] Antigravity Storage: Initialized (conversation databases will appear after first chat)"
 else
-  echo "      [INFO] Antigravity directory (~/.gemini/antigravity) will be auto-created on launch"
+  echo "      [INFO] Antigravity directory (${APP_DATA_BASE}) will be auto-created on launch"
 fi
 
 # 1.2 Check SQLite Engine
@@ -89,7 +90,7 @@ if [ "${SCRIPT_DIR}" != "${TARGET_PLUGIN_DIR}" ]; then
   fi
 
   # Copy Sidecar runtime files
-  for f in index.html server.mjs sidecar.json; do
+  for f in index.html sidecar.css server.mjs sidecar.json; do
     if [ -f "${SCRIPT_DIR}/sidecars/context-panel/${f}" ]; then
       cp -f "${SCRIPT_DIR}/sidecars/context-panel/${f}" "${TARGET_PLUGIN_DIR}/sidecars/context-panel/${f}"
     fi
@@ -139,11 +140,12 @@ if [ -f "${CFG_PATH}" ] && command -v node >/dev/null 2>&1; then
     const fs = require("fs");
     try {
       const p = process.argv[1];
-      const cfg = JSON.parse(fs.readFileSync(p, "utf8"));
+      const raw = fs.readFileSync(p, "utf8");
+      const cfg = JSON.parse(raw.charCodeAt(0) === 0xfeff ? raw.slice(1) : raw);
       cfg.plugins = cfg.plugins || {};
       if (!cfg.plugins["agy-context"] || cfg.plugins["agy-context"].enabled !== true) {
         cfg.plugins["agy-context"] = { enabled: true };
-        fs.writeFileSync(p, JSON.stringify(cfg, null, 2), "utf8");
+        fs.writeFileSync(p, JSON.stringify(cfg, null, 2) + "\n", "utf8");
         console.log("      [OK] Registered agy-context in config.json plugins map.");
       } else {
         console.log("      [OK] Plugin agy-context is registered in config.json.");
@@ -166,6 +168,7 @@ echo "[4/4] Reloading Antigravity Sidecar & MCP Dashboard Server..."
 APP_DATA_BASE="${ANTIGRAVITY_APP_DATA_DIR:-${USER_DIR}/.gemini/antigravity}"
 PLUGIN_DATA_DIR="${APP_DATA_BASE}/plugin_data/agy-context"
 mkdir -p "${PLUGIN_DATA_DIR}"
+chmod 700 "${PLUGIN_DATA_DIR}" 2>/dev/null || true
 date -u +"%Y-%m-%dT%H:%M:%SZ" > "${PLUGIN_DATA_DIR}/pending-mcp-refresh.flag" 2>/dev/null || true
 
 RELOAD_DONE=0

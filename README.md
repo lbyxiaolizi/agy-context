@@ -1,154 +1,128 @@
 # Antigravity Context & Token Inspector (`agy-context`)
 
 <p align="center">
+  <img src="assets/logo.svg" alt="Context Inspector Logo" width="56">
+</p>
+
+<p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-blue.svg" alt="License: Apache 2.0"></a>
-  <a href="https://github.com/q1uuuu/agy-context/releases"><img src="https://img.shields.io/github/v/release/q1uuuu/agy-context?color=blue&logo=github" alt="Release"></a>
-  <a href="https://github.com/q1uuuu/agy-context"><img src="https://img.shields.io/badge/Platform-Google_Antigravity-000000.svg?logo=google" alt="Platform"></a>
-  <a href="https://github.com/q1uuuu/agy-context"><img src="https://img.shields.io/badge/Node.js-%3E%3D18.0-339933.svg?logo=node.js" alt="Node.js"></a>
+  <a href="https://github.com/lbyxiaolizi/agy-context/releases"><img src="https://img.shields.io/github/v/release/lbyxiaolizi/agy-context?color=blue&logo=github" alt="Release v26.5.1"></a>
+  <a href="https://github.com/lbyxiaolizi/agy-context"><img src="https://img.shields.io/badge/Platform-Google_Antigravity-000000.svg?logo=google" alt="Platform"></a>
+  <a href="https://github.com/lbyxiaolizi/agy-context"><img src="https://img.shields.io/badge/Node.js-%3E%3D18.0-339933.svg?logo=node.js" alt="Node.js"></a>
 </p>
 
-高性能本地 Token 用量与上下文深度监控插件，专为 **Google Antigravity** 平台量身打造。
+高性能本地上下文诊断、Token 用量分析、多账号额度管理与纯 Node.js 内核定制插件，专为 **Google Antigravity** 打造（**v26.5.1**）。
 
-原生嵌入 Antigravity 右侧辅助侧边栏（Auxiliary Pane），基于后台静默 Sidecar 守护进程常驻运行，提供会话上下文诊断、本地全局用量大盘分析以及在线一键无感升级。
-
----
-
-> ###  English Overview
-> **Antigravity Context & Token Inspector** (`agy-context`) is an ultra-fast, zero-dependency extension embedded in Google Antigravity's Auxiliary Pane. It provides real-time single-session context breakdown, prompt cache ratio diagnostics, heavyweight consumer rankings, velocity growth curves, and aggregated local token usage histograms with dynamic multi-model pricing estimation. Built with Antigravity 2.0 industrial minimalism.
+提供 **双端一体视图**（左侧边栏全屏 **MCP App Dashboard** + 右侧辅助栏 **Sidecar Aux Pane**）以及 **Model-Visible 只读诊断工具**，基于纯 Node.js 零外部依赖运行。
 
 ---
 
-##  界面实机预览 (Screenshots)
-
-<p align="center">
-  <img src="assets/preview.jpg" alt="会话上下文 (单会话视图与增长曲线)" width="48%">
-  <img src="assets/preview-modal.jpg" alt="版本更新在线检查与一键无感热升级" width="48%">
-</p>
-
-<p align="center">
-  <em>左图：会话上下文（窗口占用、Prompt 缓存率、演进轨迹曲线） | 右图：在线检查更新与一键无感升级弹窗</em>
-</p>
+> ### English Overview
+> **Antigravity Context & Token Inspector** (`agy-context`, v26.5.1) provides both a **Left-Sidebar Fullscreen MCP App Dashboard** and a **Right-Sidebar Auxiliary Pane Sidecar** for Google Antigravity. It delivers real-time context window monitoring, per-turn prompt cache hit ratio & 0-cache diagnostics, 365-day activity heatmaps, live multi-task monitoring, multi-model cost analytics, encrypted multi-account switching, pure-Node kernel context unlocking & built-in prompt editing, and model-visible diagnostic MCP tools.
 
 ---
 
-##  核心特性 (Key Features)
+## 核心架构与特性 (Key Features)
 
-### 1. 会话上下文 (单会话视图 - 默认主界面)
-* **会话窗口实时占用 (Context Window Gauge)**：
-  - 动态显示当前已占用 Tokens、模型上限阈值与实时占比百分比。
-  - 健康状态动态评估（良好 / 警告 >60% / 危险 >80%），并在超载时主动推荐 `/compact` 剪枝策略。
-* **原生单色分项堆叠条 (Segmented Stacked Bar)**：
-  - 精准剖析四维构成：系统提示词与规则、工具 I/O 与文件读写、用户输入、模型历史与深度思考（Thinking）。
-* **四大深度子面板**：
-  - **构成明细**：分项 Token 绝对值与占比统计，集成工具调用频次与体积分布列表。
-  - **消耗排行 (Top 10 Heavyweight Eaters)**：抓取会话中单次消耗最大的巨型输入项（如大型代码文件、冗长命令执行输出），精准定位膨胀源头。
-  - **演进轨迹 (Token Velocity)**：SVG 平滑曲线绘制上下文随交互轮次的增长斜率，直观呈现每轮交互的增量冲击，支持悬停十字游标查阅详情。
-  - **诊断建议**：根据缓存命中率与工具消耗占比，提供个性化上下文优化指引。
+### 1. 双端控制台：左侧全屏 Dashboard + 右侧 Aux Pane
+* **左侧边栏全屏看板 (Fullscreen MCP App Dashboard)**：通过 `mcp_config.json` 启动本地 MCP App 服务（`scripts/mcp-app-server.mjs`），在 Antigravity 左侧边栏 **`Plugins -> Context Inspector`** 原生全屏展开，统一承载概览热力图、实时任务监控、单会话深潜、全局统计、多账号保险箱与内核/更新管理。
+* **右侧辅助栏常驻面板 (Sidecar Aux Pane)**：后台 Sidecar 守护进程常驻运行，支持在右侧面板实时查看当前会话窗口占用、每轮缓存命中率、大体积内容排行、全局统计与内核设置，并通过 SSE (`/api/events`) 实时同步状态与会话跳转。
+* **Model-Visible 只读诊断工具**：向对话模型开放 `get_context_summary`、`get_token_usage`、`get_account_quota` 三个只读 MCP 工具，支持在对话中直接查询上下文预算、Token/费用统计与账号配额。
 
-### 2. 本地全局用量大盘 (全局视图)
-* **多范围灵活筛选**：
-  - 支持 **今天 / 昨天 / 近 3 天 / 近 7 天 / 近 30 天** 随心切换。
-* **8 项核心指标矩阵**：
-  - 范围总 Token (百万级紧凑换算与全额计量)、输入 Token、输出 Token、Prompt 缓存命中率、API 预估费用、首字延迟 (TTFT)、正文速度 (token/s)、平均输入规模。
-  - 首字延迟与正文速度基于全局最新 10 次回复滚动采样计算中位数，真实反映当前硬件流式吞吐性能。
-* **24 小时直方柱状图与交互悬停看板**：
-  - “今天/昨天”自动呈现 24 小时（00:00 ~ 23:00）直方图，X 轴精确定位 3 小时间隔刻度。
-  - “近 3/7/30 天”自动切换为按日统计柱状图。
-  - 鼠标悬停任意柱子，右上角数据看板实时联动更新，**按真实模型单价精准核算各时间段费用**。
-* **多模型份额分布图表与明细**：
-  - **Token 用量视图**：按各模型在总消耗中的实际占比等比例呈现进度条。
-  - **预估费用视图**：单色 SVG 环形 Donut 图与模型费用占比清单。
-  - **最新主流模型覆盖**：同步 OpenRouter 实时费率（Gemini 3.8 Flash, Gemini 4 Carbon, Gemini 4 Hydrogen, Gemini 4 Argon, Claude Sonnet 4.6, Claude Opus 4.6, GPT-OSS 120B, Claude Sonnet 5.5, Claude Opus 5.5 等），支持用户自定义配置覆盖。
+### 2. 单会话诊断、每轮缓存命中率与 0-Cache 排障
+* **会话窗口实时占用 (Context Window Gauge)**：动态展示已占用 Tokens、当前有效上限 (`effectiveLimit` / `modelLimit` / 预设档位) 与健康状态（良好 / 警告 >60% / 危险 >80%）。
+* **双组与四维构成明细**：支持官方 2-Group 视图（`Instructions and tools` / `Conversation`）与四维构成剖析（系统提示词、工具 I/O、用户输入、模型输出与深度思考），并统计高频工具调用体积。
+* **双轴每轮缓存命中率曲线与明细表**：在同一张交互式 SVG 图表中同步绘制上下文 Token 增长与 **Prompt Cache Hit Ratio (%)** 曲线，附带 `每轮缓存命中记录` 明细表（Turn / Model / 上下文 / 缓存读取 / 命中率 / 输出）。
+* **0-Cache 诊断定位**：自动识别导致缓存未命中的关键原因（如同模型间隔过长 `same_model_gap_seconds` 触发 TTL 过期，或跨轮次发生 `model_switched` 模型切换）。
+* **消耗排行与压缩记录**：定位 Top 10 巨型输入项（大型文件、冗长命令输出）并记录会话自动/手动压缩节点。
 
-### 3. 原生 Antigravity 工业美学设计
-* **象牙白与黑灰极简调色板**：适配 Antigravity 原生象牙白 (`#faf9f5`) 与深色曜石黑 (`#0f0f11`)，拒绝杂乱颜色与表情符号。
-* **浮动岛屿（Island）布局**：外层容器保留舒适呼吸边距，各功能块以圆角悬浮卡片（`rounded-xl`）呈现，绝不紧贴窗口边框。
-* **专属六边形品牌标识**：搭载 q1u 专属黑白灰极简工业风几何 Logo。
-* **零侵入架构**：通过 Antigravity 官方 Sidecar 守护进程规范管理生命周期，无需手动轮询，启动即用。
+### 3. 365 天活跃热力图、多任务监控与全局用量大盘
+* **365 天活跃热力图**：支持按自然日查看历史活跃度与工作强度分布。
+* **多任务进度监控 (Task Monitor)**：实时聚合运行中、等待中与已完成会话及其子智能体 (Subagents) 进度，支持未读标记、一键定位跳转到对应会话。
+* **全局用量与费用核算**：支持 **今天 / 昨天 / 近 3 天 / 近 7 天 / 近 30 天** 切换与自定义日期范围，展示 8 项核心指标（总 Token、输入、输出、缓存命中率、预估费用、TTFT 首字延迟、生成速度 token/s、平均输入规模），并支持多模型费率表与自定义价格覆盖。
 
-### 4. 内核设置 (上下文解锁 · 内置提示词编辑)
+### 4. 多账号加密保险箱 (Multi-Account Vault)
+* **本地加密存储**：账号快照与凭据以 AES-GCM 加密保存于 `~/.gemini/antigravity/plugin_data/agy-context/accounts.vault.json`（主密钥受 OS Keychain / `secret-tool` / DPAPI 保护，配合跨进程文件锁防并发损坏）。
+* **额度实时探测与快速切换**：支持查看各模型组剩余配额百分比、重置倒计时与周额度封顶提示，支持别名管理、捕获当前账号快照及一键切换账号。
 
-第三个主标签页「内核设置」针对本地语言服务器 (`language_server`) 以及独立终端版 `agy` CLI 可执行文件提供上下文窗口解锁与内置提示词 (System Prompt) 编辑能力。实现思路参考开源项目 [agy-tool](https://github.com/justhil/agy-tool) 与上游 [q1uuuu/agy-context](https://github.com/q1uuuu/agy-context) 的 `agy-patch.py`（本项目以零外部依赖的纯 Node.js 独立实现，未复制其任何预设内容）。
+### 5. 纯 Node.js 内核定制 (上下文解锁 · 内置提示词编辑器)
+基于纯 Node.js（`scripts/binary-patcher.mjs`、`scripts/customization-service.mjs`、`scripts/context-unlocker.mjs`，零 Python 依赖）实现格式感知、固定长度的二进制检测与事务化修改：
 
-* **能力完全基于自动检测，不做任何服务端保证**：
-  - 进入页面时自动扫描候选目标文件（Desktop / IDE `language_server` 与跨平台 `agy` CLI，包括 macOS Homebrew / Linux / Windows 路径）并识别其二进制格式与架构（Mach-O / ELF / PE，arm64 / x64）；只有在二进制中定位到完整、唯一且已知的上下文指令特征 (Context Gates) 时才开放修改入口。
-  - **能否修改取决于本地文件能否被正确解析**：Antigravity 版本更新后特征可能变化、检测可能失败；检测不通过或门控状态不一致时对应功能整体禁用（fail-closed），绝不会盲写文件，也不承诺任何特定版本可用。
-  - 所有修改都要求携带检测时返回的内容指纹 (`expectedHash`) 做乐观并发校验，文件在检测后发生任何变化都会被拒绝写入。
-* **多关卡上下文窗口解锁 (原生 / 512K / 900K / 动态上限 Dynamic)**：
-  - **Server (`language_server`)**：自动适配 **Gate 3A**（`utils.GetCheckpointConfig` 动态寄存器与钳制指令重写）与 **Gate 3B**（`config.applyFeatureProviderCheckpointOverrideConfig` 阻止实验 Checkpointer 将 `max_token_limit` 重置回 256K）。
-  - **`agy` CLI**：除 Gate 3A / 3B 外，额外联动解锁 **Gate 1**（`model.SelectorModel.offersContextWindow`，对所有模型开放 `/model` 菜单的 `[Default] [256K] [512K] [900K]` 档位切换）与 **Gate 2**（`store.(*Store).ContextWindow` 绕过 Argon 白名单并安全转发至 `ContextWindowChoice`，同步写入 `~/.gemini/antigravity-cli/settings.json` 与 `~/.gemini/config/config.json`）。
-  - **模式说明**：`512K` 将压缩回退预算设为 **512,000** tokens；`900K` 将压缩回退预算设为 **900,000** tokens；**动态上限 (Dynamic)** 则完全移除客户端 256K 钳制，释放模型完整物理预算（例如 1M 上下文 / 64K 输出模型约 **983,040** tokens，CLI 对应 `Default` 档位）。
-  - **服务端模型自身的真实限额不会被修改**：超出当前所选模型服务端上限的请求仍可能被服务端拒绝或截断，本插件不提供也无法承诺绕过服务端限制。
-* **内置提示词编辑器 (纯文本)**：
-  - 从检测结果加载各内置提示词模板：编辑器实时显示 UTF-8 字节占用与槽位容量，超限时禁止保存；身份 (identity) 等关键模板为只读，仅可查看。
-  - 自定义内容**仅接受纯文本**：原版模板内含 Go 模板指令（`{{ … }}`），而客户端没有可用的 FuncMap 校验任意指令，畸形模板会导致启动崩溃，因此含 `{{` 或 `}}` 的自定义内容会被直接拒绝；需要原版内容时请使用「恢复」按钮。
-  - 「应用上下文设置」与「保存提示词」是两个独立动作：切换选项、切换模板或切换标签页都**不会自动写入** (never auto-apply)。
-  - 未保存的编辑以草稿形式自动保留（切换模板 / 目标后切回即恢复显示，并有醒目提示），绝不静默丢失；另提供「清空编辑」「恢复全部提示词」「恢复完整原始文件」三种显式回退操作。
-* **备份与恢复**：
-  - 首次修改前自动保留原始文件备份，「内核设置」页会显示备份状态与完整备份路径；「恢复完整原始文件」直接从该备份原样还原整个可执行文件。
-  - 备份保存在 `~/.gemini/agy-context-backups`，独立于插件目录，插件更新不会覆盖它。可通过 `AGY_CONTEXT_BACKUP_DIR` 指定其他目录；`AGY_CONTEXT_BINARY` 可指定未被自动发现的内核文件。
-* **重启与签名须知**：
-  - 所有写入磁盘的修改都需**手动重启 Antigravity** 才生效：面板分别显示磁盘状态与当前会话官方遥测，写入后提示重启。会话上限不能证明提示词或所选内核已经重新载入；设置页面不定时轮询，也不会自动结束或重启进程。
-  - macOS 上写入修改会对暂存文件进行 ad-hoc 重签（保留原始 `Identifier`、Hardened Runtime 及 `allow-jit` 等 ad-hoc 安全 entitlements）；执行「恢复完整原始文件」时则直接写回官方原版字节与签名。
-  - Antigravity 或 `agy` CLI 应用更新后请重新扫描。文件指纹与上次修改记录不符时，旧版本备份会被禁止用于恢复（「恢复全部提示词」/「恢复完整原始文件」将被拒绝），避免将旧版文件写入新版内核。
-  - 若更新后的新文件为官方原版 (`stock`) 状态，直接应用新的上下文设置或保存提示词时，插件会自动退役旧版备份并以新版原厂程序重新建立基线备份；若文件在外部被非原版方式修改，仍会拒绝修改以保护已有备份。
+* **多目标自动识别**：自动发现 Desktop 内核（macOS/Windows/Linux `language_server`）、旧版 IDE 扩展内核（`language_server_windows_x64.exe`）、IDE 2.6+ 后端（`~/.gemini/bin/agy`）以及独立 `agy` CLI（支持 `AGY_CONTEXT_BINARY` 指定自定义目标），识别 Mach-O 64（arm64/x64）、PE64（x64/arm64）与 ELF64（x64/arm64）。
+* **上下文门控解锁 (`stock` / `512k` / `900k` / `dynamic`)**：
+  - **Server (`language_server`)**：自动匹配并修改 **Gate 3A**（`utils.GetCheckpointConfig`，含 x64 REX 寄存器扩展）与 **Gate 3B**（`config.applyFeatureProviderCheckpointOverrideConfig`），兼容无 `EXP_CHECKPOINT` 的旧版 IDE PE 内核。
+  - **`agy` CLI**：联动解锁 **Gate 1**（`offersContextWindow`）、**Gate 2**（`store.(*Store).ContextWindow`，在 arm64/x64 上优先采用保留 `store.AutoCompactOverride` 的 Rich Tail Patch）、**Gate 3A** 与 **Gate 3B**，并事务化同步 `~/.gemini/config/config.json` 与 `~/.gemini/antigravity-cli/settings.json`（保留 `originalContextWindow` 原始基线，不污染原值）。
+* **内置系统提示词编辑器 (Built-in Prompt Editor)**：
+  - 基于 Go `embed.FS` 精确解析内置 `.tmpl` 槽位，`identity.tmpl` 为只读保护；编辑器实时显示 UTF-8 字节预算进度条，拒绝 `{{` / `}}` 与 `\0` 等可能导致启动异常的输入，并对 x64 `genericsystemprompt.applyEdits` 初始化校验做同步切换。
+* **安全备份、基线重设与事务回滚**：
+  - 首次修改前自动将原始二进制完整备份至插件目录外的 `~/.gemini/agy-context-backups`（可通过 `AGY_CONTEXT_BACKUP_DIR` 覆盖）。
+  - 每次修改前强制校验当前文件 SHA-256（`expectedHash` 乐观锁），macOS 修改后自动执行 ad-hoc 重签（保留原始 `Identifier` 与安全 entitlements）；执行恢复原版时原样写回原始字节与签名。
+  - 客户端升级为新版官方原版 (`stock`) 时支持手动/自动重建基线 (`rebaseline`)；写入或配置同步失败时自动执行事务回滚。
 
-本功能的回归检查：`node --test scripts/binary-patcher.test.mjs`。测试使用临时二进制样本、独立配置与备份目录，不修改已安装的 Antigravity。
-
-### 5. 检查更新与一键无感升级
-* **全自动在线版本感知**：静默与 GitHub Releases 对齐，当发现新版本时在顶栏低调浮现呼吸徽章。
-* **一键无缝热重载**：内置专属更新弹窗，支持查阅版本更新日志（Release Notes），点击「立即更新」全自动完成跨平台下载、解压、备份、原子覆写与后台服务热重启，零繁琐手动替换。
+### 6. 在线检查更新与一键热重载
+* 自动检查 GitHub Releases（支持 SHA-256 校验与 `raw.githubusercontent.com` / jsDelivr 回退），下载后原子备份、精简安装运行时白名单文件、失败时自动清理新增文件并安全回滚，随后通过 `ManageSidecar` + `RefreshMcpServers` 自动热重载后台服务。
 
 ---
 
-##  安装与分发 (Quick Start)
+## 安装与分发 (Quick Start)
 
-### 方式一：一键自动安装 (推荐)
+> **前置要求**：系统 `PATH` 中需包含 **Node.js >= 18.0**（左侧边栏全屏 MCP App Dashboard 通过 `mcp_config.json` 调用 `node` 启动）。
 
-克隆或解压本扩展包至本地后，直接执行配套安装脚本：
+克隆或解压本仓库后，在目录内运行对应平台的安装脚本：
+
+#### macOS / Linux:
+```bash
+chmod +x install.sh && ./install.sh
+```
 
 #### Windows (PowerShell):
 ```powershell
 .\install.ps1
 ```
 
-#### macOS / Linux (Terminal):
+安装脚本会自动完成：
+1. 若源码较新则自动执行 `node scripts/build-mcp-app.mjs` 构建 `mcp-app/dashboard.html`。
+2. 仅复制精简运行时白名单文件至 `~/.gemini/config/plugins/agy-context`（排除源码、测试与旧版遗留文件）。
+3. 以无 BOM UTF-8 写入/更新 `~/.gemini/config/config.json` 中的 `plugins["agy-context"].enabled = true`。
+4. 写入 `pending-mcp-refresh.flag` 并自动触发 Sidecar 重启（`DISABLE -> ENABLE`）及 `RefreshMcpServers` 热注册。
+
+---
+
+## 唤出与使用 (How to Open)
+
+1. **左侧全屏看板（推荐）**：打开 Antigravity 左侧边栏 **`Plugins`** -> **`Context Inspector`**。
+2. **右侧辅助栏面板**：点击 Antigravity 右上角 `...` 菜单 -> **`Extensions >`** -> 选择 **`Context Usage`**。
+3. **对话内快捷链接**：在任意对话中点击或打开 `sidecar://agy-context/context-panel/`。
+
+---
+
+## 一键卸载 (Uninstall)
+
+在源码目录或已安装插件目录中运行卸载脚本：
+
+* **macOS / Linux**：`./uninstall.sh`
+* **Windows (PowerShell)**：`.\uninstall.ps1`
+
+卸载流程会先安全停止后台 Sidecar 进程，再删除插件目录、遗留 sidecar 目录、运行时状态标志并清理 `config.json` 注册项，最后调用 `RefreshMcpServers` 刷新 MCP 列表。  
+用户持久化数据（账号保险箱与 Token 索引 `~/.gemini/antigravity/plugin_data/agy-context`）以及内核原始备份（`~/.gemini/agy-context-backups`）默认保留以防数据或恢复基线丢失，脚本结束时会提示具体路径以便按需手动清理。
+
+---
+
+## 开发与测试 (Development & Tests)
+
 ```bash
-chmod +x install.sh && ./install.sh
+# 重新打包单文件 MCP App Dashboard
+node scripts/build-mcp-app.mjs
+
+# 运行全部单元测试（使用独立合成样本与临时目录，不触碰真实 Antigravity 二进制或用户配置）
+node --test scripts/binary-patcher.test.mjs scripts/context-analyzer.test.mjs
 ```
 
-安装脚本会自动将扩展放置到 Antigravity 全局插件目录并自动热激活 Sidecar 服务。
-
 ---
 
-##  唤出与使用
+## License & Credits
 
-在 Antigravity 中有便捷方式唤出看板：
-1. **侧边栏原生直达**：点击 Antigravity 右上角 `...` 菜单 -> **`Extensions >`** -> 选择 **`Context Usage`**，即可在右侧 Auxiliary Pane 原生展开。
-2. **对话内一键展开**：在任何会话中点击链接直接打开：  
-   `[⚡ 打开上下文监控看板](sidecar://agy-context/context-panel/)`
-3. **全局常驻守护**：后台 Sidecar 守护进程随 Antigravity 静默运行，实时自动跟踪模型交互与 Token 变动，无需手动触发。
-
----
-
-##  一键干净卸载
-
-如需彻底移除扩展，在解压目录运行：
-* **Windows**：`.\uninstall.ps1`
-* **macOS / Linux**：`./uninstall.sh`
-
-脚本将自动安全注销 Sidecar 进程，并彻底清理所有配置文件，绝不残留多余的菜单项与后台孤儿进程。
-
----
-
-##  License & Credits
-
-* **Author**: [q1u](https://github.com/q1uuuu)
-* **Repository**: [https://github.com/q1uuuu/agy-context](https://github.com/q1uuuu/agy-context)
+* **Repository**: [https://github.com/lbyxiaolizi/agy-context](https://github.com/lbyxiaolizi/agy-context)
 * **Platform**: Google Antigravity
-* **License**: [Apache License 2.0](LICENSE) - Copyright (c) 2026 q1u
-
----
-
-##  致谢与交流
-* **[Linuxdo](https://linux.do)**
+* **License**: [Apache License 2.0](LICENSE)
+* **Kernel Reference**: [justhil/agy-tool](https://github.com/justhil/agy-tool)

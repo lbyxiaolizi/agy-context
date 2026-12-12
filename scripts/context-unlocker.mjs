@@ -7,14 +7,19 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
+import crypto from 'node:crypto';
 import {
   listTargets,
   inspectTarget,
   applyCustomization,
   getConfigPaths,
   getBackupDir,
-  resetTargetDiscoveryCache
+  resetTargetDiscoveryCache,
+  syncContextWindowConfigs,
+  isContextWindowConfigSynced
 } from './customization-service.mjs';
+
+const stripBom = (text) => (typeof text === 'string' && text.charCodeAt(0) === 0xfeff ? text.slice(1) : text);
 
 export const PRESET_LIMITS = {
   dynamic: null,
@@ -28,13 +33,6 @@ const PRESET_TO_CONTEXT_MODE = {
   '512k': '512k',
   '900k': '900k',
   dynamic: 'dynamic'
-};
-
-const PRESET_TO_CONFIG_VALUE = {
-  '900k': '900K',
-  '512k': '512K',
-  '256k': '256K',
-  dynamic: ''
 };
 
 const inspectCache = new Map();
@@ -51,11 +49,41 @@ function getSettingsFilePath() {
   return path.join(getPluginDataDir(), 'context-settings.json');
 }
 
-function getBackupMetadataMtime() {
+function getBackupFileState(target) {
   try {
-    return fs.statSync(path.join(getBackupDir(), 'metadata.json')).mtimeMs;
+    const backupDir = getBackupDir();
+    const metaPath = path.join(backupDir, 'metadata.json');
+    if (!fs.existsSync(metaPath)) return 'nometa';
+    const mst = fs.statSync(metaPath);
+    const meta = JSON.parse(stripBom(fs.readFileSync(metaPath, 'utf8')));
+    const normPath = process.platform === 'win32'
+      ? path.resolve(target.path).toLowerCase()
+      : path.resolve(target.path);
+    const keyHash = crypto.createHash('sha256').update(normPath).digest('hex').slice(0, 16);
+    const key = `${target.id}--${keyHash}`;
+    let entry = meta?.targets?.[key];
+    if (!entry && process.platform === 'win32' && meta?.targets) {
+      for (const [k, v] of Object.entries(meta.targets)) {
+        if (k.startsWith(`${target.id}--`) && v?.path && path.resolve(v.path).toLowerCase() === normPath) {
+          entry = v;
+          break;
+        }
+      }
+    }
+    const backupFile = entry?.backupFile || '';
+    let binState = 'none';
+    if (backupFile) {
+      const binPath = path.join(backupDir, backupFile);
+      if (fs.existsSync(binPath)) {
+        const bst = fs.statSync(binPath);
+        binState = `${bst.mtimeMs}:${bst.size}`;
+      } else {
+        binState = 'missing';
+      }
+    }
+    return `${mst.mtimeMs}:${mst.size}:${backupFile}:${binState}`;
   } catch {
-    return 0;
+    return 'err';
   }
 }
 
@@ -106,33 +134,43 @@ function formatGatesDetails(info) {
   return lines.join('\n');
 }
 
+function isDesktopTargetId(id) {
+  return id === 'desktop' || id === 'desktop_alt';
+}
+
+function isCliTargetId(id) {
+  return id === 'cli' || id.startsWith('cli_');
+}
+
 function selectPrimaryTargets() {
   const allTargets = listTargets();
   if (process.env.AGY_CONTEXT_BINARY) {
     const customTarget = allTargets.find((t) => t.id === 'custom') || null;
     return {
-      desktop: customTarget,
-      cli: null
+      desktop: null,
+      cli: null,
+      targets: customTarget ? [customTarget] : []
     };
   }
-  const desktop = allTargets.find((t) => t.exists && !t.id.startsWith('cli')) || null;
-  const cli = allTargets.find((t) => t.exists && t.id.startsWith('cli')) || null;
-  return { desktop, cli };
+  const existing = allTargets.filter((t) => t.exists);
+  const desktop = existing.find((t) => isDesktopTargetId(t.id)) || null;
+  const cli = existing.find((t) => isCliTargetId(t.id)) || null;
+  return { desktop, cli, targets: existing };
 }
 
 function resolveRequestedTargets(target = 'all') {
-  const { desktop, cli } = selectPrimaryTargets();
-  const normalized = String(target || 'all').toLowerCase();
+  const { targets } = selectPrimaryTargets();
+  const normalized = String(target || 'all').trim().toLowerCase();
+  if (normalized === 'all') {
+    return targets.filter((t) => t.exists);
+  }
   if (normalized === 'desktop') {
-    return desktop ? [{ kind: 'desktop', ...desktop }] : [];
+    return targets.filter((t) => t.exists && isDesktopTargetId(t.id));
   }
   if (normalized === 'cli') {
-    return cli ? [{ kind: 'cli', ...cli }] : [];
+    return targets.filter((t) => t.exists && isCliTargetId(t.id));
   }
-  const list = [];
-  if (desktop) list.push({ kind: 'desktop', ...desktop });
-  if (cli) list.push({ kind: 'cli', ...cli });
-  return list;
+  return targets.filter((t) => t.exists && t.id.toLowerCase() === normalized);
 }
 
 function inspectSingleTarget(target, presetKey) {
@@ -140,11 +178,16 @@ function inspectSingleTarget(target, presetKey) {
     return {
       path: target?.path || null,
       targetId: target?.id || null,
+      label: target?.label || target?.id || null,
       exists: false,
       isUnlocked: false,
       isOfficialUnpatched: false,
       mode: 'missing',
       supported: false,
+      format: null,
+      arch: null,
+      targetKind: null,
+      error: null,
       details: 'Binary not found',
       hasBackup: false,
       staleBackup: false,
@@ -154,42 +197,72 @@ function inspectSingleTarget(target, presetKey) {
   }
 
   const st = fs.statSync(target.path);
-  const metaMtime = getBackupMetadataMtime();
-  const cacheKey = `${target.id}|${target.path}`;
-  const sig = `${st.mtimeMs}:${st.size}:${presetKey}:${metaMtime}`;
+  const backupState = getBackupFileState(target);
+  const cacheKey = `${target.id}|${process.platform === 'win32' ? target.path.toLowerCase() : target.path}`;
+  const sig = `${st.mtimeMs}:${st.size}:${presetKey}:${backupState}`;
   const cached = inspectCache.get(cacheKey);
   if (cached && cached.sig === sig) {
     return cached.value;
   }
 
-  const info = inspectTarget(target.id);
-  const mode = info.context?.mode || 'unknown';
-  const supported = Boolean(info.context?.supported);
-  const isDesktop = !target.id.startsWith('cli');
+  const isDesktop = isDesktopTargetId(target.id);
+  try {
+    const info = inspectTarget(target.id);
+    const mode = info.context?.mode || 'unknown';
+    const supported = Boolean(info.context?.supported);
 
-  const value = {
-    path: target.path,
-    targetId: target.id,
-    exists: true,
-    isUnlocked: Boolean(supported && mode && mode !== 'stock' && mode !== 'unknown'),
-    isOfficialUnpatched: Boolean(mode === 'stock'),
-    mode,
-    supported,
-    details: formatGatesDetails(info),
-    hasBackup: Boolean(info.backupAvailable),
-    staleBackup: Boolean(info.staleBackup),
-    canAutoRebaseline: Boolean(info.canAutoRebaseline),
-    appVersion: detectShortAppVersion(target.path, isDesktop)
-  };
-  inspectCache.set(cacheKey, { sig, value });
-  return value;
+    const value = {
+      path: target.path,
+      targetId: target.id,
+      label: target.label || target.id,
+      exists: true,
+      isUnlocked: Boolean(supported && mode && mode !== 'stock' && mode !== 'unknown'),
+      isOfficialUnpatched: Boolean(mode === 'stock'),
+      mode,
+      supported,
+      format: info.format || null,
+      arch: info.arch || null,
+      targetKind: info.context?.targetKind || null,
+      error: null,
+      details: formatGatesDetails(info),
+      hasBackup: Boolean(info.backupAvailable),
+      staleBackup: Boolean(info.staleBackup),
+      canAutoRebaseline: Boolean(info.canAutoRebaseline),
+      appVersion: detectShortAppVersion(target.path, isDesktop)
+    };
+    inspectCache.set(cacheKey, { sig, value });
+    return value;
+  } catch (err) {
+    const errorMsg = err?.message || String(err);
+    const value = {
+      path: target.path,
+      targetId: target.id,
+      label: target.label || target.id,
+      exists: true,
+      isUnlocked: false,
+      isOfficialUnpatched: false,
+      mode: 'error',
+      supported: false,
+      format: null,
+      arch: null,
+      targetKind: null,
+      error: errorMsg,
+      details: `[Target] ${target.id}\n[Error] ${errorMsg}`,
+      hasBackup: false,
+      staleBackup: false,
+      canAutoRebaseline: false,
+      appVersion: detectShortAppVersion(target.path, isDesktop)
+    };
+    inspectCache.set(cacheKey, { sig, value });
+    return value;
+  }
 }
 
 export function getSavedPreset() {
   try {
     const settingsFile = getSettingsFilePath();
     if (fs.existsSync(settingsFile)) {
-      const data = JSON.parse(fs.readFileSync(settingsFile, 'utf8'));
+      const data = JSON.parse(stripBom(fs.readFileSync(settingsFile, 'utf8')));
       const rawPreset = data?.preset;
       const preset = Object.prototype.hasOwnProperty.call(PRESET_LIMITS, rawPreset) ? rawPreset : '512k';
       return {
@@ -209,7 +282,10 @@ export function savePreset(preset, { syncCli = true } = {}) {
   const settingsFile = getSettingsFilePath();
   const dir = path.dirname(settingsFile);
   if (!fs.existsSync(dir)) {
-    fs.mkdirSync(dir, { recursive: true });
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  }
+  if (process.platform !== 'win32') {
+    try { fs.chmodSync(dir, 0o700); } catch {}
   }
   const tmpFile = `${settingsFile}.tmp.${process.pid}.${Date.now()}`;
   const payload = JSON.stringify({
@@ -217,7 +293,7 @@ export function savePreset(preset, { syncCli = true } = {}) {
     updatedAt: new Date().toISOString()
   }, null, 2) + '\n';
   try {
-    fs.writeFileSync(tmpFile, payload, 'utf8');
+    fs.writeFileSync(tmpFile, payload, { encoding: 'utf8', mode: 0o600 });
     fs.renameSync(tmpFile, settingsFile);
   } catch (err) {
     try { if (fs.existsSync(tmpFile)) fs.unlinkSync(tmpFile); } catch {}
@@ -225,24 +301,15 @@ export function savePreset(preset, { syncCli = true } = {}) {
   }
 
   let syncedCli = false;
-  if (syncCli && (!process.env.AGY_CONTEXT_PLUGIN_DATA_DIR || process.env.AGY_CONTEXT_CONFIG_DIR)) {
+  const canSyncConfig =
+    syncCli &&
+    (!process.env.AGY_CONTEXT_PLUGIN_DATA_DIR || process.env.AGY_CONTEXT_CONFIG_DIR) &&
+    (!process.env.AGY_CONTEXT_TEST_MODE || process.env.AGY_CONTEXT_CONFIG_DIR);
+  if (canSyncConfig) {
     try {
-      const { main, cliSettings } = getConfigPaths();
-      const targetConfigPath = cliSettings || main;
-      if (targetConfigPath && fs.existsSync(targetConfigPath)) {
-        const current = JSON.parse(fs.readFileSync(targetConfigPath, 'utf8'));
-        if (current && typeof current === 'object' && !Array.isArray(current)) {
-          current.contextWindow = PRESET_TO_CONFIG_VALUE[validKey];
-          const cfgTmp = `${targetConfigPath}.tmp.${process.pid}.${Date.now()}`;
-          try {
-            fs.writeFileSync(cfgTmp, JSON.stringify(current, null, 2) + '\n', 'utf8');
-            fs.renameSync(cfgTmp, targetConfigPath);
-            syncedCli = true;
-          } catch {
-            try { if (fs.existsSync(cfgTmp)) fs.unlinkSync(cfgTmp); } catch {}
-          }
-        }
-      }
+      const contextMode = PRESET_TO_CONTEXT_MODE[validKey] || '512k';
+      const syncResult = syncContextWindowConfigs(contextMode);
+      syncedCli = Boolean(syncResult?.synced);
     } catch {}
   }
 
@@ -258,21 +325,42 @@ export async function getOverallUnlockStatus({ forceRefresh = false } = {}) {
     clearUnlockCaches();
   }
   const preset = getSavedPreset();
-  const { desktop: desktopTarget, cli: cliTarget } = selectPrimaryTargets();
-  const desktop = desktopTarget ? inspectSingleTarget(desktopTarget, preset.preset) : null;
-  const cli = cliTarget ? inspectSingleTarget(cliTarget, preset.preset) : null;
+  const { desktop: desktopTarget, cli: cliTarget, targets: discovered } = selectPrimaryTargets();
+  const targets = discovered.map((t) => inspectSingleTarget(t, preset.preset));
+  const byId = new Map(targets.map((item) => [item.targetId, item]));
+  const desktop = desktopTarget ? (byId.get(desktopTarget.id) || null) : null;
+  const cli = cliTarget ? (byId.get(cliTarget.id) || null) : null;
 
   return {
     desktop,
     cli,
+    targets,
     activePreset: preset.preset,
     targetLimit: preset.targetLimit
   };
 }
 
-export async function applyUnlock(target = 'all') {
-  const { preset } = getSavedPreset();
-  const contextMode = PRESET_TO_CONTEXT_MODE[preset] || '512k';
+export async function applyUnlock(target = 'all', presetOverride) {
+  let effectivePreset;
+  let hasOverride = false;
+  if (presetOverride !== undefined && presetOverride !== null && String(presetOverride).trim() !== '') {
+    const norm = String(presetOverride).trim().toLowerCase();
+    const mapped = norm === 'stock' ? '256k' : norm;
+    if (!Object.prototype.hasOwnProperty.call(PRESET_LIMITS, mapped)) {
+      return {
+        success: false,
+        message: `无效上下文预设档位: ${presetOverride}`,
+        output: '',
+        results: []
+      };
+    }
+    effectivePreset = mapped;
+    hasOverride = true;
+  } else {
+    effectivePreset = getSavedPreset().preset;
+  }
+
+  const contextMode = PRESET_TO_CONTEXT_MODE[effectivePreset] || '512k';
   const targets = resolveRequestedTargets(target).filter((t) => t.exists);
 
   if (targets.length === 0) {
@@ -284,6 +372,10 @@ export async function applyUnlock(target = 'all') {
     };
   }
 
+  const shouldCheckConfigSync =
+    (!process.env.AGY_CONTEXT_PLUGIN_DATA_DIR || process.env.AGY_CONTEXT_CONFIG_DIR) &&
+    (!process.env.AGY_CONTEXT_TEST_MODE || process.env.AGY_CONTEXT_CONFIG_DIR);
+
   const results = [];
   const messages = [];
   const outputs = [];
@@ -292,9 +384,20 @@ export async function applyUnlock(target = 'all') {
   for (const t of targets) {
     try {
       const info = inspectTarget(t.id);
-      if (info.context?.mode === contextMode && !info.staleBackup) {
+      const configSynced = shouldCheckConfigSync ? isContextWindowConfigSynced(contextMode) : true;
+      const hasRequiredBackup = contextMode === 'stock' ? true : Boolean(info.backupAvailable);
+      if (info.context?.mode === contextMode && !info.staleBackup && hasRequiredBackup && configSynced) {
         const note = `[${t.id}] 已处于 ${contextMode.toUpperCase()} 模式，无需重复写入`;
         results.push({ targetId: t.id, path: t.path, unchanged: true, mode: contextMode });
+        messages.push(note);
+        outputs.push(`${note}\n${formatGatesDetails(info)}`);
+        continue;
+      }
+
+      if (info.context?.mode === 'stock' && contextMode === 'stock' && !info.backupAvailable && !configSynced) {
+        syncContextWindowConfigs('stock');
+        const note = `[${t.id}] 已同步恢复官方配置 (256K/默认)`;
+        results.push({ targetId: t.id, path: t.path, applied: true, mode: 'stock' });
         messages.push(note);
         outputs.push(`${note}\n${formatGatesDetails(info)}`);
         continue;
@@ -319,8 +422,12 @@ export async function applyUnlock(target = 'all') {
 
   clearUnlockCaches();
   const anySucceeded = results.some((r) => r.applied || r.unchanged);
+  const ok = anySucceeded && errors.length === 0;
+  if (hasOverride && ok) {
+    savePreset(effectivePreset, { syncCli: false });
+  }
   return {
-    success: anySucceeded && errors.length === 0,
+    success: ok,
     message: [...messages, ...errors].join('；'),
     output: outputs.join('\n\n'),
     results
@@ -383,7 +490,24 @@ export async function restoreOriginal(target = 'all') {
   clearUnlockCaches();
   const ok = (anyRestored || anyAlreadyStock) && errors.length === 0;
   if (ok) {
-    savePreset('256k', { syncCli: false });
+    const normalizedTarget = String(target || 'all').trim().toLowerCase();
+    const isAll = normalizedTarget === 'all';
+    let anyOtherUnlocked = false;
+    if (!isAll) {
+      const currentPreset = getSavedPreset().preset;
+      const { targets: allRemaining } = selectPrimaryTargets();
+      for (const rem of allRemaining) {
+        if (!rem.exists) continue;
+        const summary = inspectSingleTarget(rem, currentPreset);
+        if (summary.isUnlocked) {
+          anyOtherUnlocked = true;
+          break;
+        }
+      }
+    }
+    if (isAll || !anyOtherUnlocked) {
+      savePreset('256k', { syncCli: false });
+    }
   }
 
   return {

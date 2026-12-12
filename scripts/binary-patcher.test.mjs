@@ -8,6 +8,26 @@ import http from 'node:http';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { inspectBinary, patchBinary } from './binary-patcher.mjs';
+import {
+  inspectTarget,
+  applyCustomization,
+  commitStaged,
+  resetTargetDiscoveryCache
+} from './customization-service.mjs';
+import {
+  getOverallUnlockStatus,
+  applyUnlock,
+  restoreOriginal,
+  savePreset,
+  getSavedPreset,
+  clearUnlockCaches
+} from './context-unlocker.mjs';
+import {
+  compareSemver,
+  copyDirSync,
+  rollbackPluginFiles,
+  downloadFile
+} from './updater.mjs';
 
 const CHECKPOINT_SYM = 'google3/third_party/jetski/cortex/utils/utils.GetCheckpointConfig';
 const EXP_CHECKPOINT_SYM = 'google3/third_party/jetski/cortex/config/config.applyFeatureProviderCheckpointOverrideConfig';
@@ -468,6 +488,546 @@ test('HTTP settings apply (including dynamic), independent restore, conflicts an
       child.kill();
       await once(child, 'exit');
     }
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+function elfFromMacho(funcs, patches, arch = 'x64', { withSections = true } = {}) {
+  const buf = writeMachoBase(funcs, arch);
+  const va = 0x400000;
+  buf.fill(0, 0, 0x1000);
+  buf.fill(0, 0x1000, 0x1800);
+  // ELF64 little-endian header
+  buf.writeUInt32LE(0x464c457f, 0);
+  buf[4] = 2; // ELFCLASS64
+  buf[5] = 1; // ELFDATA2LSB
+  buf[6] = 1; // EV_CURRENT
+  buf.writeUInt16LE(2, 16); // ET_EXEC
+  buf.writeUInt16LE(arch === 'arm64' ? 183 : 62, 18);
+  buf.writeUInt32LE(1, 20);
+  buf.writeBigUInt64LE(BigInt(va + 0x1000), 24);
+  buf.writeBigUInt64LE(64n, 32); // e_phoff
+  buf.writeUInt16LE(64, 52); // e_ehsize
+  buf.writeUInt16LE(56, 54); // e_phentsize
+  buf.writeUInt16LE(1, 56); // e_phnum
+  // Single PT_LOAD segment covering 0..0x8000 at va
+  buf.writeUInt32LE(1, 64); // p_type = PT_LOAD
+  buf.writeUInt32LE(7, 68); // p_flags = PF_R|PF_W|PF_X
+  buf.writeBigUInt64LE(0n, 72); // p_offset
+  buf.writeBigUInt64LE(BigInt(va), 80); // p_vaddr
+  buf.writeBigUInt64LE(BigInt(va), 88); // p_paddr
+  buf.writeBigUInt64LE(BigInt(buf.length), 96); // p_filesz
+  buf.writeBigUInt64LE(BigInt(buf.length), 104); // p_memsz
+  buf.writeBigUInt64LE(0x1000n, 112);
+
+  // Rewrite pclntab & embed.FS entries using ELF base VA (0x400000)
+  writePclntab(buf, 0x2000, va + 0x1000, funcs, arch);
+  const templates = ['identity.tmpl', 'guidelines.tmpl', 'function_call.tmpl'];
+  templates.forEach((name, i) => {
+    const nameOffset = 0x3000 + i * 256, data = 0x4000 + i * 256, entry = 0x3800 + i * 48;
+    buf.fill(0, nameOffset, nameOffset + 256);
+    buf.write(PREFIX + name, nameOffset);
+    buf.fill(' ', data, data + 128);
+    buf.write(`Original ${name}`, data);
+    [va + nameOffset, (PREFIX + name).length, va + data, 128].forEach((n, j) => buf.writeBigUInt64LE(BigInt(n), entry + j * 8));
+  });
+
+  if (withSections) {
+    // Write .shstrtab at 0x6000 and 4 Elf64_Shdr at 0x6100
+    const shstrOff = 0x6000;
+    const shoff = 0x6100;
+    const shstr = '\0.text\0.gopclntab\0.shstrtab\0';
+    buf.write(shstr, shstrOff);
+    buf.writeBigUInt64LE(BigInt(shoff), 40);
+    buf.writeUInt16LE(64, 58); // e_shentsize
+    buf.writeUInt16LE(4, 60); // e_shnum
+    buf.writeUInt16LE(3, 62); // e_shstrndx
+    const writeShdr = (idx, nameIdx, type, addr, offset, size) => {
+      const p = shoff + idx * 64;
+      buf.writeUInt32LE(nameIdx, p);
+      buf.writeUInt32LE(type, p + 4);
+      buf.writeBigUInt64LE(BigInt(addr), p + 16);
+      buf.writeBigUInt64LE(BigInt(offset), p + 24);
+      buf.writeBigUInt64LE(BigInt(size), p + 32);
+    };
+    writeShdr(1, shstr.indexOf('.text'), 1, va + 0x1000, 0x1000, 0x1000);
+    writeShdr(2, shstr.indexOf('.gopclntab'), 1, va + 0x2000, 0x2000, 0x800);
+    writeShdr(3, shstr.indexOf('.shstrtab'), 3, 0, shstrOff, shstr.length);
+  }
+
+  patches.forEach(([offset, bytes]) => {
+    if (Buffer.isBuffer(bytes)) bytes.copy(buf, offset);
+    else if (Array.isArray(bytes)) putWords(buf, offset, bytes);
+    else Buffer.from(bytes, 'hex').copy(buf, offset);
+  });
+  return buf;
+}
+
+test('ELF64 x64 & arm64 (with section headers and stripped PT_LOAD fallback) patch and restore cleanly', () => {
+  const x64CallDisp = Buffer.alloc(4);
+  x64CallDisp.writeInt32LE(0x1080 - (0x1110 + 5), 0);
+  const x64Funcs = [
+    { name: CHECKPOINT_SYM, startOff: 0x1000, endOff: 0x1080 },
+    { name: SELECT_EXP_SYM, startOff: 0x1080, endOff: 0x10c0 },
+    { name: EXP_CHECKPOINT_SYM, startOff: 0x1100, endOff: 0x1180 }
+  ];
+  const x64Patches = [
+    [0x1000, '8b54244c81fa00e80300be00e803000f42f289742450'],
+    [0x1080, 'c3'],
+    [0x1110, 'e8' + x64CallDisp.toString('hex') + '4885c084c07512b801000000c3']
+  ];
+  const armFuncs = [
+    { name: CHECKPOINT_SYM, startOff: 0x1000, endOff: 0x1080 },
+    { name: EXP_CHECKPOINT_SYM, startOff: 0x1100, endOff: 0x1180 }
+  ];
+  const armPatches = [
+    [0x1000, ARM64_CLAMP_WINDOW],
+    [0x1110, [0x94000010, 0xb40000c1, 0xf9002be0, 0xaa0103e0, 0xaa0203e1, 0x97ffff00, 0xf9402be0, 0xf94027e1, 0xaa0003e2]]
+  ];
+
+  for (const [label, original] of [
+    ['ELF64 x64 sections', elfFromMacho(x64Funcs, x64Patches, 'x64', { withSections: true })],
+    ['ELF64 x64 stripped', elfFromMacho(x64Funcs, x64Patches, 'x64', { withSections: false })],
+    ['ELF64 arm64 sections', elfFromMacho(armFuncs, armPatches, 'arm64', { withSections: true })],
+    ['ELF64 arm64 stripped', elfFromMacho(armFuncs, armPatches, 'arm64', { withSections: false })]
+  ]) {
+    const before = inspectBinary(original);
+    assert.equal(before.format, 'ELF', label);
+    assert.equal(before.context.supported, true, label);
+    assert.equal(before.context.mode, 'stock', label);
+    let current = original;
+    for (const mode of ['512k', '900k', 'dynamic', '512k']) {
+      current = patchBinary(current, { contextMode: mode }, original);
+      const st = inspectBinary(current);
+      assert.equal(st.context.supported, true, `${label} -> ${mode}`);
+      assert.equal(st.context.mode, mode, `${label} -> ${mode}`);
+    }
+    assert.equal(patchBinary(current, { contextMode: 'stock' }, original).equals(original), true, label);
+  }
+
+  // Spoofed pclntab outside .gopclntab section is ignored when ELF section headers exist
+  const spoofedElf = elfFromMacho(x64Funcs, x64Patches, 'x64', { withSections: true });
+  spoofedElf.copy(spoofedElf, 0x5000, 0x2000, 0x2800);
+  assert.equal(inspectBinary(spoofedElf).context.mode, 'stock');
+});
+
+test('legacyIdePe re-inspects as supported across 512k/900k/dynamic and restores to 128k stock', () => {
+  const funcs = [{ name: CHECKPOINT_SYM, startOff: 0x1000, endOff: 0x1080 }];
+  // cmp ecx, 128000 (0x0001f400); mov edx, 128000; cmovb edx, ecx
+  const original = peFromMacho(funcs, [
+    [0x1000, '8b4c245429d181f900f40100ba00f401000f42d18954244c']
+  ]);
+  const initial = inspectBinary(original);
+  assert.equal(initial.context.supported, true);
+  assert.equal(initial.context.mode, 'stock');
+
+  let current = original;
+  for (const mode of ['512k', '900k', 'dynamic', '512k']) {
+    current = patchBinary(current, { contextMode: mode }, original);
+    const info = inspectBinary(current);
+    assert.equal(info.context.supported, true, `legacyIdePe ${mode} must remain supported`);
+    assert.equal(info.context.mode, mode, `legacyIdePe mode=${mode}`);
+  }
+  const restored = patchBinary(current, { contextMode: 'stock' }, original);
+  assert.equal(restored.equals(original), true);
+
+  // Modern PE (256K stock + SELECT_EXP_SYM) missing EXP_CHECKPOINT still fails closed
+  const brokenModern = peFixture();
+  const expIdx = brokenModern.indexOf(Buffer.from(EXP_CHECKPOINT_SYM + '\0'));
+  brokenModern.write('X', expIdx + EXP_CHECKPOINT_SYM.length - 1);
+  assert.equal(inspectBinary(brokenModern).context.supported, false);
+});
+
+test('x64 Gate 3A REX registers (r8d..r15d) and rich AutoCompactOverride-preserving Gate 2 work cleanly', () => {
+  const callDisp = Buffer.alloc(4);
+  callDisp.writeInt32LE(0x1080 - (0x1110 + 5), 0);
+  // cmp r8d, 256000 (41 81 f8 00e80300); mov r9d, 256000 (41 b9 00e80300); cmovb r9d, r8d (45 0f 42 c8)
+  const rexPe = peFromMacho([
+    { name: CHECKPOINT_SYM, startOff: 0x1000, endOff: 0x1080 },
+    { name: SELECT_EXP_SYM, startOff: 0x1080, endOff: 0x10c0 },
+    { name: EXP_CHECKPOINT_SYM, startOff: 0x1100, endOff: 0x1180 }
+  ], [
+    [0x1000, '4181f800e8030041b900e80300450f42c8'],
+    [0x1080, 'c3'],
+    [0x1110, 'e8' + callDisp.toString('hex') + '4885c084c07512b801000000c3']
+  ]);
+  let cur = rexPe;
+  for (const mode of ['512k', '900k', 'dynamic', '512k']) {
+    cur = patchBinary(cur, { contextMode: mode }, rexPe);
+    const info = inspectBinary(cur);
+    assert.equal(info.context.supported, true, `REX ${mode}`);
+    assert.equal(info.context.mode, mode, `REX ${mode}`);
+  }
+  assert.equal(patchBinary(cur, { contextMode: 'stock' }, rexPe).equals(rexPe), true);
+
+  // Rich x64 CLI Gate 2 preserving AutoCompactOverride
+  const ovDisp = Buffer.alloc(4);
+  ovDisp.writeInt32LE(0x1180 - (0x1290 + 5), 0); // Store.ContextWindow + 0x10 -> AutoCompactOverride (0x1180)
+  // At 0x1280: sub rsp, 0x38 (48 83 ec 38); mov [rsp+0x20], rax (48 89 44 24 20)
+  // At 0x1290: call 0x1180; test bl, bl (84 db); jnz +0x18 (75 18 -> 0x12b1); 24x NOP; at 0x12b1: add rsp, 0x38 (48 83 c4 38); ret (c3)
+  const cwBytes =
+    '4883ec384889442420' + '90'.repeat(7) +
+    'e8' + ovDisp.toString('hex') + '84db7518' + '90'.repeat(24) +
+    '4883c438c3';
+  const richCli = peFromMacho([
+    { name: CHECKPOINT_SYM, startOff: 0x1000, endOff: 0x1080 },
+    { name: SELECT_EXP_SYM, startOff: 0x1080, endOff: 0x10c0 },
+    { name: EXP_CHECKPOINT_SYM, startOff: 0x1100, endOff: 0x1180 },
+    { name: OVERRIDE_SYM, startOff: 0x1180, endOff: 0x1200 },
+    { name: OFFERS_SYM, startOff: 0x1200, endOff: 0x1240 },
+    { name: STORE_CHOICE_SYM, startOff: 0x1240, endOff: 0x1280 },
+    { name: STORE_CW_SYM, startOff: 0x1280, endOff: 0x1320 }
+  ], [
+    [0x1000, '8b54244c81fa00e80300be00e803000f42f289742450'],
+    [0x1080, 'c3'],
+    [0x1110, 'e8' + callDisp.toString('hex') + '4885c084c00f8520000000c3'],
+    [0x1180, 'c3'],
+    [0x1200, '4883ec204889442410c3'],
+    [0x1240, 'b800000000c3'],
+    [0x1280, cwBytes]
+  ]);
+  const richPatched = patchBinary(richCli, { contextMode: 'dynamic' }, richCli);
+  const richInfo = inspectBinary(richPatched);
+  assert.equal(richInfo.context.supported, true);
+  assert.equal(richInfo.context.mode, 'dynamic');
+  assert.deepEqual(richInfo.context.gates.map(g => g.id), ['gate1', 'gate2-tail', 'gate3a', 'gate3b']);
+  // Function prologue and call to AutoCompactOverride remained untouched
+  assert.deepEqual(richPatched.subarray(0x1280, 0x1295), richCli.subarray(0x1280, 0x1295));
+  assert.equal(patchBinary(richPatched, { contextMode: 'stock' }, richCli).equals(richCli), true);
+});
+
+test('template 0/6/7/8-byte edits, 1..5-byte rejection, non-unique identity prefix, and guardPatch', () => {
+  const original = binaryFixture();
+  // Inject a duplicate unreferenced copy of PREFIX + 'identity.tmpl' elsewhere in data
+  original.write(PREFIX + 'identity.tmpl', 0x6000);
+  const inspected = inspectBinary(original);
+  const slotCap = inspected.templates.find(t => t.name === 'guidelines.tmpl').capacity;
+  assert.equal(slotCap, 128);
+
+  // 0, 6, 7, 8 remaining bytes preserve trailing user spaces accurately
+  for (const rem of [0, 6, 7, 8]) {
+    const content = 'A'.repeat(slotCap - rem - 3) + '   ';
+    const patched = patchBinary(original, { templates: { 'guidelines.tmpl': content } }, original);
+    const readback = inspectBinary(patched).templates.find(t => t.name === 'guidelines.tmpl').content;
+    assert.equal(readback, content, `remaining=${rem} should preserve exact content without raw space pollution`);
+  }
+
+  // 1..5 remaining bytes fail closed without mutating binary
+  for (const rem of [1, 2, 3, 4, 5]) {
+    const content = 'B'.repeat(slotCap - rem);
+    const snap = Buffer.from(original);
+    assert.throws(() => patchBinary(original, { templates: { 'guidelines.tmpl': content } }, snap));
+    assert.deepEqual(original, snap);
+  }
+
+  // guardPatch toggles genericsystemprompt.applyEdits on x64 and restores on restorePrompts
+  const callDisp = Buffer.alloc(4);
+  callDisp.writeInt32LE(0x1080 - (0x1110 + 5), 0);
+  const guardBinary = peFromMacho([
+    { name: CHECKPOINT_SYM, startOff: 0x1000, endOff: 0x1080 },
+    { name: SELECT_EXP_SYM, startOff: 0x1080, endOff: 0x10c0 },
+    { name: EXP_CHECKPOINT_SYM, startOff: 0x1100, endOff: 0x1180 },
+    { name: 'google3/third_party/jetski/prompt/genericsystemprompt.applyEdits', startOff: 0x1200, endOff: 0x1260 }
+  ], [
+    [0x1000, '8b54244c81fa00e80300be00e803000f42f289742450'],
+    [0x1080, 'c3'],
+    [0x1110, 'e8' + callDisp.toString('hex') + '4885c084c07512b801000000c3'],
+    [0x1200, '488b71104889742458488b711848897424384889d1e8000000004883f8010f8474ffffff']
+  ]);
+  const promptPatched = patchBinary(guardBinary, { templates: { 'guidelines.tmpl': 'Custom prompt' } }, guardBinary);
+  const guardTailOff = 0x1200 + 21 + 5;
+  assert.equal(promptPatched.subarray(guardTailOff, guardTailOff + 10).toString('hex'), '4883f801e975ffffff90');
+  const promptRestored = patchBinary(promptPatched, { restorePrompts: true }, guardBinary);
+  assert.equal(promptRestored.subarray(guardTailOff, guardTailOff + 10).toString('hex'), '4883f8010f8474ffffff');
+});
+
+test('customization-service handles BOM config.json, rebaseline, and Windows commitStaged failure recovery', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-cust-test-'));
+  const prevEnv = {
+    AGY_CONTEXT_BINARY: process.env.AGY_CONTEXT_BINARY,
+    AGY_CONTEXT_BACKUP_DIR: process.env.AGY_CONTEXT_BACKUP_DIR,
+    AGY_CONTEXT_CONFIG_DIR: process.env.AGY_CONTEXT_CONFIG_DIR,
+    AGY_CONTEXT_PLUGIN_DATA_DIR: process.env.AGY_CONTEXT_PLUGIN_DATA_DIR,
+    AGY_CONTEXT_TEST_MODE: process.env.AGY_CONTEXT_TEST_MODE
+  };
+  try {
+    const binPath = path.join(dir, 'language_server.exe');
+    const backupDir = path.join(dir, 'backups');
+    const configDir = path.join(dir, 'config');
+    const pluginDataDir = path.join(dir, 'plugin_data');
+    fs.mkdirSync(configDir, { recursive: true });
+    const configPath = path.join(configDir, 'config.json');
+    fs.writeFileSync(configPath, '\uFEFF' + JSON.stringify({ contextWindow: '128K', keepField: 42 }, null, 2), 'utf8');
+    const original = peFixture();
+    fs.writeFileSync(binPath, original, { mode: 0o755 });
+
+    process.env.AGY_CONTEXT_BINARY = binPath;
+    process.env.AGY_CONTEXT_BACKUP_DIR = backupDir;
+    process.env.AGY_CONTEXT_CONFIG_DIR = configDir;
+    process.env.AGY_CONTEXT_PLUGIN_DATA_DIR = pluginDataDir;
+    process.env.AGY_CONTEXT_TEST_MODE = '1';
+    clearUnlockCaches();
+
+    // 1. Apply 512k with BOM-prefixed config.json -> writes BOM-free UTF-8 and preserves keepField
+    const insp1 = inspectTarget('custom');
+    const res512 = await applyCustomization({ targetId: 'custom', expectedHash: insp1.hash, contextMode: '512k' });
+    assert.equal(res512.context.mode, '512k');
+    const rawAfter = fs.readFileSync(configPath, 'utf8');
+    assert.equal(rawAfter.charCodeAt(0) === 0xfeff, false);
+    assert.deepEqual(JSON.parse(rawAfter), { contextWindow: '512K', keepField: 42 });
+
+    // 2. Restore original, then simulate external stock binary update and explicit { rebaseline: true }
+    const resRestore = await applyCustomization({ targetId: 'custom', expectedHash: res512.hash, restoreAll: true });
+    assert.equal(resRestore.context.mode, 'stock');
+    assert.deepEqual(JSON.parse(fs.readFileSync(configPath, 'utf8')), { contextWindow: '128K', keepField: 42 });
+
+    const alteredStock = Buffer.from(original);
+    alteredStock[alteredStock.length - 1] = 0x77;
+    fs.writeFileSync(binPath, alteredStock);
+    const staleInsp = inspectTarget('custom');
+    assert.equal(staleInsp.staleBackup, true);
+    assert.equal(staleInsp.canAutoRebaseline, true);
+
+    const rebaselined = await applyCustomization({ targetId: 'custom', expectedHash: staleInsp.hash, rebaseline: true });
+    assert.equal(rebaselined.backupAvailable, false);
+    assert.equal(rebaselined.staleBackup, undefined);
+
+    // 3. Simulated Windows commitStaged double-failure surfaces error, preserves oldPath, and sets txn.binaryReplaced
+    const targetFile = path.join(dir, 'fake.exe');
+    const stagedFile = path.join(dir, '.fake.exe.staged');
+    fs.writeFileSync(targetFile, 'OLD_BIN');
+    fs.writeFileSync(stagedFile, 'NEW_BIN');
+    const origPlatformDesc = Object.getOwnPropertyDescriptor(process, 'platform');
+    const origRenameSync = fs.renameSync;
+    const txn = { binaryReplaced: false };
+    Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+    fs.renameSync = (from, to) => {
+      if (from === stagedFile && to === targetFile) {
+        const e = new Error('locked');
+        e.code = 'EBUSY';
+        throw e;
+      }
+      if (to === targetFile && from.includes('.agy-old-')) {
+        const e = new Error('restore denied');
+        e.code = 'EACCES';
+        throw e;
+      }
+      return origRenameSync(from, to);
+    };
+    try {
+      assert.throws(
+        () => commitStaged({ stagedPath: stagedFile }, targetFile, txn),
+        /CRITICAL:.*restore denied/
+      );
+      assert.equal(txn.binaryReplaced, true);
+      assert.ok(txn.oldPath && fs.existsSync(txn.oldPath));
+      assert.equal(fs.readFileSync(txn.oldPath, 'utf8'), 'OLD_BIN');
+    } finally {
+      fs.renameSync = origRenameSync;
+      Object.defineProperty(process, 'platform', origPlatformDesc);
+    }
+  } finally {
+    for (const [k, v] of Object.entries(prevEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    clearUnlockCaches();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('context-unlocker isolates custom targets, handles 422 errors, preserves config baseline, and checks backup .bin mtime', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-unlocker-test-'));
+  const prevEnv = {
+    AGY_CONTEXT_BINARY: process.env.AGY_CONTEXT_BINARY,
+    AGY_CONTEXT_BACKUP_DIR: process.env.AGY_CONTEXT_BACKUP_DIR,
+    AGY_CONTEXT_CONFIG_DIR: process.env.AGY_CONTEXT_CONFIG_DIR,
+    AGY_CONTEXT_PLUGIN_DATA_DIR: process.env.AGY_CONTEXT_PLUGIN_DATA_DIR,
+    AGY_CONTEXT_TEST_MODE: process.env.AGY_CONTEXT_TEST_MODE
+  };
+  try {
+    const binPath = path.join(dir, 'custom-ls');
+    const badPath = path.join(dir, 'bad-ls');
+    const backupDir = path.join(dir, 'backups');
+    const configDir = path.join(dir, 'config');
+    const pluginDataDir = path.join(dir, 'plugin_data');
+    fs.mkdirSync(configDir, { recursive: true });
+    const configPath = path.join(configDir, 'config.json');
+    fs.writeFileSync(configPath, JSON.stringify({ contextWindow: '128K', unrelated: 'ok' }, null, 2));
+    fs.writeFileSync(binPath, peFixture(), { mode: 0o755 });
+    fs.writeFileSync(badPath, Buffer.from('#!/bin/sh\necho not a binary\n'));
+
+    process.env.AGY_CONTEXT_BINARY = binPath;
+    process.env.AGY_CONTEXT_BACKUP_DIR = backupDir;
+    process.env.AGY_CONTEXT_CONFIG_DIR = configDir;
+    process.env.AGY_CONTEXT_PLUGIN_DATA_DIR = pluginDataDir;
+    process.env.AGY_CONTEXT_TEST_MODE = '1';
+    clearUnlockCaches();
+
+    // 1. custom target appears in targets[], NOT folded into desktop
+    const st1 = await getOverallUnlockStatus({ forceRefresh: true });
+    assert.equal(st1.desktop, null);
+    assert.equal(st1.cli, null);
+    assert.equal(st1.targets.length, 1);
+    assert.equal(st1.targets[0].targetId, 'custom');
+    assert.equal(st1.targets[0].supported, true);
+
+    // 2. savePreset preserves originalContextWindow baseline across multiple preset switches
+    savePreset('900k');
+    savePreset('512k');
+    assert.equal(JSON.parse(fs.readFileSync(configPath, 'utf8')).contextWindow, '512K');
+    const unlockRes = await applyUnlock('CUSTOM', '900k');
+    assert.equal(unlockRes.success, true, unlockRes.message);
+    assert.equal(getSavedPreset().preset, '900k');
+    assert.equal(JSON.parse(fs.readFileSync(configPath, 'utf8')).contextWindow, '900K');
+
+    // 3. Deleting .bin backup invalidates inspectCache without needing forceRefresh
+    const st2 = await getOverallUnlockStatus({ forceRefresh: false });
+    assert.equal(st2.targets[0].hasBackup, true);
+    const binBackups = fs.readdirSync(backupDir).filter(f => f.endsWith('.bin'));
+    assert.equal(binBackups.length, 1);
+    fs.unlinkSync(path.join(backupDir, binBackups[0]));
+    const st3 = await getOverallUnlockStatus({ forceRefresh: false });
+    assert.equal(st3.targets[0].hasBackup, false);
+    assert.equal(st3.targets[0].staleBackup, true);
+
+    // 4. Re-apply 512k (auto-rebaseline or fresh backup on stock) -> restoreOriginal('custom') restores 128K & resets preset
+    fs.writeFileSync(binPath, peFixture(), { mode: 0o755 });
+    clearUnlockCaches();
+    await applyCustomization({ targetId: 'custom', expectedHash: inspectTarget('custom').hash, rebaseline: true });
+    const unlockedAgain = await applyUnlock('custom', '512k');
+    assert.equal(unlockedAgain.success, true, unlockedAgain.message);
+    const restored = await restoreOriginal('custom');
+    assert.equal(restored.success, true, restored.message);
+    assert.deepEqual(JSON.parse(fs.readFileSync(configPath, 'utf8')), { contextWindow: '128K', unrelated: 'ok' });
+    assert.equal(getSavedPreset().preset, '256k');
+
+    // 5. Unanalyzable target returns mode:'error' without crashing getOverallUnlockStatus
+    process.env.AGY_CONTEXT_BINARY = badPath;
+    resetTargetDiscoveryCache();
+    const badStatus = await getOverallUnlockStatus({ forceRefresh: true });
+    assert.equal(badStatus.targets.length, 1);
+    assert.equal(badStatus.targets[0].exists, true);
+    assert.equal(badStatus.targets[0].supported, false);
+    assert.equal(badStatus.targets[0].mode, 'error');
+    assert.ok(badStatus.targets[0].error);
+  } finally {
+    for (const [k, v] of Object.entries(prevEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    clearUnlockCaches();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('updater compareSemver, symlink-safe runtimeOnly copyDirSync, and rollbackPluginFiles behave cleanly', () => {
+  assert.equal(compareSemver('26.5.1-beta.1', '26.5.1'), -1);
+  assert.equal(compareSemver('26.5.1', '26.5.2-alpha'), -1);
+  assert.equal(compareSemver('26.5.2-alpha', '26.5.2'), -1);
+  assert.equal(compareSemver('26.5.1-beta.2', '26.5.1-beta.10'), -1);
+  assert.equal(compareSemver('v26.5.1+build.9', '26.5.1'), 0);
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-updater-test-'));
+  try {
+    const src = path.join(dir, 'src');
+    const dst = path.join(dir, 'dst');
+    const backup = path.join(dir, 'backup');
+    fs.mkdirSync(path.join(src, 'sidecars', 'context-panel'), { recursive: true });
+    fs.mkdirSync(path.join(src, 'assets'), { recursive: true });
+    fs.mkdirSync(path.join(src, 'mcp-app', 'src'), { recursive: true });
+    fs.mkdirSync(path.join(src, 'scripts'), { recursive: true });
+    fs.writeFileSync(path.join(src, 'plugin.json'), '{"version":"26.5.1"}');
+    fs.writeFileSync(path.join(src, 'LICENSE'), 'Apache-2.0');
+    fs.writeFileSync(path.join(src, 'sidecars', 'context-panel', 'sidecar.css'), 'body{}');
+    fs.writeFileSync(path.join(src, 'assets', 'theme.css'), ':root{}');
+    fs.writeFileSync(path.join(src, 'assets', 'preview.jpg'), 'stale');
+    fs.writeFileSync(path.join(src, 'mcp-app', 'dashboard.html'), '<html></html>');
+    fs.writeFileSync(path.join(src, 'mcp-app', 'src', 'app.js'), 'dev');
+    fs.writeFileSync(path.join(src, 'scripts', 'updater.mjs'), 'export {};');
+    fs.writeFileSync(path.join(src, 'scripts', 'binary-patcher.test.mjs'), 'test');
+    fs.symlinkSync(path.join(src, 'plugin.json'), path.join(src, 'README.md'));
+
+    copyDirSync(src, dst, { runtimeOnly: true });
+    assert.equal(fs.existsSync(path.join(dst, 'sidecars', 'context-panel', 'sidecar.css')), true);
+    assert.equal(fs.existsSync(path.join(dst, 'assets', 'theme.css')), true);
+    assert.equal(fs.existsSync(path.join(dst, 'mcp-app', 'dashboard.html')), true);
+    assert.equal(fs.existsSync(path.join(dst, 'scripts', 'updater.mjs')), true);
+    assert.equal(fs.existsSync(path.join(dst, 'LICENSE')), true);
+    assert.equal(fs.existsSync(path.join(dst, 'README.md')), false); // source symlink skipped
+    assert.equal(fs.existsSync(path.join(dst, 'assets', 'preview.jpg')), false);
+    assert.equal(fs.existsSync(path.join(dst, 'mcp-app', 'src')), false);
+    assert.equal(fs.existsSync(path.join(dst, 'scripts', 'binary-patcher.test.mjs')), false);
+
+    // Destination symlink is rejected rather than written through
+    const targetOutside = path.join(dir, 'outside.txt');
+    fs.writeFileSync(targetOutside, 'keep');
+    fs.symlinkSync(targetOutside, path.join(dst, 'README.md'));
+    fs.unlinkSync(path.join(src, 'README.md'));
+    fs.writeFileSync(path.join(src, 'README.md'), 'new readme');
+    assert.throws(() => copyDirSync(src, dst, { runtimeOnly: true }), /symbolic link/);
+    assert.equal(fs.readFileSync(targetOutside, 'utf8'), 'keep');
+    fs.unlinkSync(path.join(dst, 'README.md'));
+
+    // Rollback restores LICENSE and removes newly added files not in backup
+    fs.mkdirSync(backup, { recursive: true });
+    copyDirSync(dst, backup);
+    fs.writeFileSync(path.join(dst, 'LICENSE'), 'CORRUPT');
+    fs.writeFileSync(path.join(dst, 'scripts', 'newly-added.mjs'), 'extra');
+    const rb = rollbackPluginFiles(backup, dst, ['scripts', 'sidecars', 'mcp-app', 'assets', 'plugin.json', 'LICENSE']);
+    assert.equal(rb.ok, true);
+    assert.equal(fs.readFileSync(path.join(dst, 'LICENSE'), 'utf8'), 'Apache-2.0');
+    assert.equal(fs.existsSync(path.join(dst, 'scripts', 'newly-added.mjs')), false);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('updater downloadFile checks content-length, aborts cleanly, and verifies SHA-256 digest', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-dl-test-'));
+  const crypto = await import('node:crypto');
+  const payload = Buffer.from('hello-agy-context-zip-payload');
+  const validSha = crypto.createHash('sha256').update(payload).digest('hex');
+  const srv = http.createServer((req, res) => {
+    if (req.url === '/ok') {
+      res.writeHead(200, { 'Content-Length': String(payload.length) });
+      res.end(payload);
+    } else {
+      res.writeHead(404);
+      res.end();
+    }
+  });
+  const rawTruncSrv = net.createServer((sock) => {
+    sock.once('data', () => {
+      sock.end('HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\nshort');
+    });
+  });
+  srv.listen(0, '127.0.0.1');
+  rawTruncSrv.listen(0, '127.0.0.1');
+  await Promise.all([once(srv, 'listening'), once(rawTruncSrv, 'listening')]);
+  const port = srv.address().port;
+  const truncPort = rawTruncSrv.address().port;
+  try {
+    const okPath = path.join(dir, 'ok.zip');
+    await downloadFile(`http://127.0.0.1:${port}/ok`, okPath, null, { expectedSha256: validSha });
+    assert.deepEqual(fs.readFileSync(okPath), payload);
+
+    const badShaPath = path.join(dir, 'badsha.zip');
+    await assert.rejects(
+      downloadFile(`http://127.0.0.1:${port}/ok`, badShaPath, null, { expectedSha256: '0'.repeat(64) }),
+      /SHA-256 verification failed/
+    );
+    assert.equal(fs.existsSync(badShaPath), false);
+
+    const truncPath = path.join(dir, 'trunc.zip');
+    await assert.rejects(
+      downloadFile(`http://127.0.0.1:${truncPort}/truncated`, truncPath),
+      /(Incomplete download|Download stream aborted|closed prematurely)/
+    );
+    assert.equal(fs.existsSync(truncPath), false);
+  } finally {
+    srv.close();
+    rawTruncSrv.close();
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
